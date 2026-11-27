@@ -110,4 +110,103 @@ function p(){m(),f()}
 function l(t){return t&&t.message?String(t.message):String(t||"")}
 function g(t){ot.setBlobDownload({filename:"formatted.json",content:t,type:"application/json;charset=utf-8"})}
 function y(t,n,e,o){if(ot.clearDownload(),!t)return a(),"";try{var i=r(t,n,e);return p(),g(i),i}catch(a){if(!o)return p(),l(a);try{if(!window.JSONRepair||"function"!=typeof JSONRepair.jsonrepair)throw new Error("JSON repair is unavailable.");var s=JSONRepair.jsonrepair(t);return i=r(s,n,e),p(),g(i),i}catch(t){return p(),l(t)}}}
-var h;t(".theme").click(function(){h&&h.setAttribute("theme","1"===localStorage.getItem("DARK")?"monokai":"default-light")});var v=t("#information"),w=null;v.length&&(t(window).on("monacoReady",m),t(window).one("methodLoad",function(){m(),t(document).on("text-import:start",function(){t("#output").val(""),ot.clearDownload(),a()}),t(document).on("text-import:success",function(){t("#auto-update").prop("checked")||a()})}),v.on("click",".json-formatter-diagnostic",function(){var n=t(this).data("marker");if(n)try{t("#input").monacoEditor("selectMarker",n)}catch(t){}})),window.json={validate:n,minify:e,format:r,formatAndRender:y,view:o,unescape:unescapeJson,escape:escapeJson}}(jQuery);
+function sanitizeJson(input, mode, targetKeysStr, maskStyle, formatMode) {
+  if (!input || !String(input).trim()) return "";
+  mode = mode || "mask";
+  maskStyle = maskStyle || "fixed";
+  formatMode = formatMode || "pretty-2";
+
+  var parsed;
+  try {
+    parsed = parseSmart(input);
+  } catch (e) {
+    return "Invalid JSON: " + (e && e.message ? e.message : e);
+  }
+
+  var targetKeys = null;
+  if (targetKeysStr && String(targetKeysStr).trim()) {
+    var rawList = String(targetKeysStr).split(/[,;\n\s]+/);
+    targetKeys = Object.create(null);
+    for (var i = 0; i < rawList.length; i++) {
+      var k = rawList[i].trim().toLowerCase();
+      if (k) targetKeys[k] = true;
+    }
+  }
+
+  function maskString(str) {
+    var s = String(str);
+    if (!s) return "";
+    if (maskStyle === "fixed") {
+      return "***";
+    }
+    if (maskStyle === "repeat") {
+      return "*".repeat(s.length);
+    }
+    if (maskStyle === "partial") {
+      if (s.length <= 4) return "*".repeat(s.length);
+      var visibleStart = Math.min(2, Math.floor(s.length / 4));
+      var visibleEnd = Math.min(2, Math.floor(s.length / 4));
+      var maskedCount = s.length - visibleStart - visibleEnd;
+      return s.slice(0, visibleStart) + "*".repeat(maskedCount) + s.slice(s.length - visibleEnd);
+    }
+    return "***";
+  }
+
+  function maskVal(val) {
+    if (val === null || val === undefined) return null;
+    var t = typeof val;
+    if (t === "string") return maskString(val);
+    if (t === "number") {
+      if (maskStyle === "fixed") return 0;
+      var strNum = String(val);
+      if (maskStyle === "repeat") return strNum.replace(/\d/g, "9");
+      return 0;
+    }
+    if (t === "boolean") return false;
+    return val;
+  }
+
+  function clearVal(val) {
+    if (val === null || val === undefined) return null;
+    var t = typeof val;
+    if (t === "string") return "";
+    if (t === "number") return 0;
+    if (t === "boolean") return false;
+    return val;
+  }
+
+  function transformNode(node, currentKey) {
+    var isTargetKey = true;
+    if (targetKeys) {
+      isTargetKey = Boolean(currentKey && targetKeys[String(currentKey).toLowerCase()]);
+    }
+
+    if (node === null || typeof node !== "object") {
+      if (isTargetKey) {
+        return mode === "clear" ? clearVal(node) : maskVal(node);
+      }
+      return node;
+    }
+
+    if (Array.isArray(node)) {
+      return node.map(function(item) {
+        return transformNode(item, currentKey);
+      });
+    }
+
+    var result = {};
+    for (var key in node) {
+      if (Object.prototype.hasOwnProperty.call(node, key)) {
+        result[key] = transformNode(node[key], key);
+      }
+    }
+    return result;
+  }
+
+  var sanitized = transformNode(parsed, null);
+
+  if (formatMode === "compact") return JSON.stringify(sanitized);
+  if (formatMode === "pretty-4") return JSON.stringify(sanitized, null, 4);
+  return JSON.stringify(sanitized, null, 2);
+}
+var h;t(".theme").click(function(){h&&h.setAttribute("theme","1"===localStorage.getItem("DARK")?"monokai":"default-light")});var v=t("#information"),w=null;v.length&&(t(window).on("monacoReady",m),t(window).one("methodLoad",function(){m(),t(document).on("text-import:start",function(){t("#output").val(""),ot.clearDownload(),a()}),t(document).on("text-import:success",function(){t("#auto-update").prop("checked")||a()})}),v.on("click",".json-formatter-diagnostic",function(){var n=t(this).data("marker");if(n)try{t("#input").monacoEditor("selectMarker",n)}catch(t){}})),window.json={validate:n,minify:e,format:r,formatAndRender:y,view:o,unescape:unescapeJson,escape:escapeJson,sanitize:sanitizeJson}}(jQuery);

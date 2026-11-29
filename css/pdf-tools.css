@@ -332,10 +332,76 @@
   text-align: right;
 }
 
+.ocr-output-container {
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  height: 100%;
+  min-height: 340px;
+}
+
+.ocr-metrics-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.55rem;
+}
+
+.ocr-metric-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.22rem 0.6rem;
+  font-size: 12px;
+  font-family: ui-monospace, monospace;
+  border-radius: 9999px;
+  border: 1px solid var(--var-border-color);
+  background-color: var(--var-main-bg-color);
+  color: var(--var-font-color);
+}
+
+.ocr-metric-badge strong {
+  color: var(--var-sidebar-color);
+}
+
+.ocr-result-textarea {
+  flex: 1;
+  width: 100%;
+  min-height: 250px;
+  padding: 0.875rem;
+  border: 1px solid var(--var-border-color);
+  border-radius: 0.5rem;
+  background-color: var(--var-input-bg-color);
+  color: var(--var-font-color);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13.5px;
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.ocr-result-textarea:focus {
+  border-color: var(--var-primary);
+  box-shadow: 0 0 0 3px rgba(var(--var-primary-rgb), 0.14);
+}
+
 html.dark-theme .pdf-file-item,
-html.dark-theme .pdf-page-card {
+html.dark-theme .pdf-page-card,
+html.dark-theme .ocr-metric-badge {
   background-color: #0b0f19;
   border-color: #1e293b;
+}
+
+html.dark-theme .ocr-metric-badge strong {
+  color: #f8fafc;
+}
+
+html.dark-theme .ocr-result-textarea {
+  background-color: #0b0f19;
+  border-color: #334155;
+  color: #f1f5f9;
 }
 
 html.dark-theme .pdf-toolbar,

@@ -1197,6 +1197,630 @@
     return applyWatermark;
   }
 
+  // ============================================================================
+  // 4. IMAGE TO TEXT (OCR) HELPERS & CONTROLLER
+  // ============================================================================
+  function preprocessOcrPixels(rgba, mode) {
+    var m = String(mode || 'none').toLowerCase();
+    if (!rgba || m === 'none') return rgba;
+
+    var len = rgba.length;
+    var i;
+
+    if (m === 'grayscale') {
+      for (i = 0; i < len; i += 4) {
+        var gray = Math.round(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
+        rgba[i] = gray;
+        rgba[i + 1] = gray;
+        rgba[i + 2] = gray;
+      }
+      return rgba;
+    }
+
+    if (m === 'contrast') {
+      var factor = 1.65;
+      for (i = 0; i < len; i += 4) {
+        var lum = 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+        var c = Math.round((lum - 128) * factor + 128);
+        if (c < 0) c = 0;
+        if (c > 255) c = 255;
+        rgba[i] = c;
+        rgba[i + 1] = c;
+        rgba[i + 2] = c;
+      }
+      return rgba;
+    }
+
+    if (m === 'invert') {
+      for (i = 0; i < len; i += 4) {
+        var ir = 255 - rgba[i];
+        var ig = 255 - rgba[i + 1];
+        var ib = 255 - rgba[i + 2];
+        var ilum = Math.round(0.299 * ir + 0.587 * ig + 0.114 * ib);
+        rgba[i] = ilum;
+        rgba[i + 1] = ilum;
+        rgba[i + 2] = ilum;
+      }
+      return rgba;
+    }
+
+    if (m === 'threshold') {
+      var sum = 0;
+      var count = Math.max(1, len >>> 2);
+      var lums = new Uint8Array(count);
+      var idx = 0;
+      for (i = 0; i < len; i += 4) {
+        var g = Math.round(0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]);
+        lums[idx++] = g;
+        sum += g;
+      }
+      var avg = sum / count;
+      var cutoff = Math.max(60, Math.min(200, Math.round(avg * 0.92)));
+      idx = 0;
+      for (i = 0; i < len; i += 4) {
+        var bin = lums[idx++] >= cutoff ? 255 : 0;
+        rgba[i] = bin;
+        rgba[i + 1] = bin;
+        rgba[i + 2] = bin;
+      }
+      return rgba;
+    }
+
+    return rgba;
+  }
+
+  function formatOcrText(rawText, whitespaceMode) {
+    var text = String(rawText == null ? '' : rawText).replace(/\r\n?/g, '\n');
+    var mode = String(whitespaceMode || 'preserve').toLowerCase();
+
+    var lines = text.split('\n').map(function (line) {
+      return line.replace(/[ \t]+$/g, '');
+    });
+
+    if (mode === 'trim-empty') {
+      lines = lines.filter(function (line) {
+        return line.trim().length > 0;
+      });
+      return lines.join('\n').trim();
+    }
+
+    if (mode === 'merge-lines') {
+      var normalized = lines.join('\n').trim();
+      if (!normalized) return '';
+      var paragraphs = normalized.split(/\n{2,}/);
+      return paragraphs.map(function (p) {
+        return p.split('\n').map(function (l) { return l.trim(); }).filter(Boolean).join(' ');
+      }).filter(Boolean).join('\n\n');
+    }
+
+    return lines.join('\n').trim();
+  }
+
+  function computeTextMetrics(text) {
+    var s = String(text == null ? '' : text);
+    var trimmed = s.trim();
+    var chars = s.length;
+    var words = trimmed ? trimmed.split(/\s+/).length : 0;
+    var lines = s.length === 0 ? 0 : s.replace(/\r\n?/g, '\n').split('\n').length;
+    return {
+      chars: chars,
+      words: words,
+      lines: lines
+    };
+  }
+
+  function combineOcrResults(items, separatorMode) {
+    var list = Array.isArray(items) ? items : [];
+    var sep = String(separatorMode || 'newline').toLowerCase();
+    var chunks = [];
+    var confSum = 0;
+    var confCount = 0;
+
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i] || {};
+      var txt = String(item.text == null ? '' : item.text).trim();
+      if (typeof item.confidence === 'number' && !isNaN(item.confidence) && item.confidence >= 0) {
+        confSum += item.confidence;
+        confCount++;
+      }
+      if (sep === 'header') {
+        var header = '--- [' + (i + 1) + '] ' + (item.filename || ('Image ' + (i + 1))) + ' ---';
+        chunks.push(txt ? (header + '\n' + txt) : (header + '\n(No text detected)'));
+      } else if (txt) {
+        chunks.push(txt);
+      }
+    }
+
+    var combinedText = chunks.join('\n\n');
+    var avgConfidence = confCount > 0 ? Number((confSum / confCount).toFixed(1)) : 0;
+    var metrics = computeTextMetrics(combinedText);
+
+    return {
+      text: combinedText,
+      averageConfidence: avgConfidence,
+      chars: metrics.chars,
+      words: metrics.words,
+      lines: metrics.lines
+    };
+  }
+
+  function initImageToText() {
+    var items = [];
+    var nextId = 1;
+    var ocrJobId = 0;
+    var lastConfidence = null;
+    var activeWorker = null;
+    var activeWorkerLang = null;
+    var activeLogger = null;
+
+    function buildOcrCanvas(item, preprocessMode) {
+      var rot = ((item.rotation % 360) + 360) % 360;
+      var swapDims = rot === 90 || rot === 270;
+      var w = swapDims ? item.height : item.width;
+      var h = swapDims ? item.width : item.height;
+
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, w);
+      canvas.height = Math.max(1, h);
+      var ctx = canvas.getContext('2d');
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      if (rot !== 0) {
+        ctx.rotate((rot * Math.PI) / 180);
+      }
+      ctx.drawImage(item.img, -item.width / 2, -item.height / 2, item.width, item.height);
+      ctx.restore();
+
+      if (preprocessMode && preprocessMode !== 'none') {
+        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        preprocessOcrPixels(imgData.data, preprocessMode);
+        ctx.putImageData(imgData, 0, 0);
+      }
+
+      return canvas;
+    }
+
+    function recognizeCanvas(canvas, lang, onProgress) {
+      if (!window.Tesseract) {
+        return Promise.reject(new Error('Tesseract.js OCR engine is not loaded. Please check your connection and try again.'));
+      }
+      activeLogger = onProgress;
+
+      if (activeWorker && activeWorkerLang === lang && typeof activeWorker.recognize === 'function') {
+        return activeWorker.recognize(canvas);
+      }
+
+      var cleanupPromise = Promise.resolve();
+      if (activeWorker && typeof activeWorker.terminate === 'function') {
+        var oldWorker = activeWorker;
+        activeWorker = null;
+        activeWorkerLang = null;
+        cleanupPromise = Promise.resolve(oldWorker.terminate()).catch(function () {});
+      }
+
+      return cleanupPromise.then(function () {
+        if (typeof window.Tesseract.createWorker === 'function') {
+          return window.Tesseract.createWorker(lang, 1, {
+            logger: function (m) {
+              if (activeLogger) activeLogger(m);
+            }
+          }).then(function (worker) {
+            if (worker && typeof worker.recognize === 'function') {
+              activeWorker = worker;
+              activeWorkerLang = lang;
+              return worker.recognize(canvas);
+            }
+            return window.Tesseract.recognize(canvas, lang, {
+              logger: function (m) {
+                if (activeLogger) activeLogger(m);
+              }
+            });
+          }).catch(function () {
+            return window.Tesseract.recognize(canvas, lang, {
+              logger: function (m) {
+                if (activeLogger) activeLogger(m);
+              }
+            });
+          });
+        }
+
+        return window.Tesseract.recognize(canvas, lang, {
+          logger: function (m) {
+            if (activeLogger) activeLogger(m);
+          }
+        });
+      });
+    }
+
+    function updateDownloadAndMetrics(text, confidence) {
+      var metrics = computeTextMetrics(text);
+      var outFilename = ($('#ocr-output-filename').val() || 'extracted-text.txt').trim() || 'extracted-text.txt';
+      if (!/\.(txt|md|log|csv|json)$/i.test(outFilename)) {
+        outFilename += '.txt';
+      }
+
+      if (text && text.length > 0) {
+        var utf8Bytes = typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(text)
+          : stringToAsciiBytes(text);
+        if (window.ot && ot.setBlobDownload) {
+          ot.setBlobDownload({
+            filename: outFilename,
+            content: utf8Bytes,
+            type: 'text/plain;charset=utf-8'
+          });
+        }
+      } else if (window.ot && ot.clearDownload) {
+        ot.clearDownload();
+      }
+
+      var badgesHtml = '';
+      badgesHtml += '<span class="ocr-metric-badge">Words: <strong>' + metrics.words + '</strong></span>';
+      badgesHtml += '<span class="ocr-metric-badge">Chars: <strong>' + metrics.chars + '</strong></span>';
+      badgesHtml += '<span class="ocr-metric-badge">Lines: <strong>' + metrics.lines + '</strong></span>';
+      if (typeof confidence === 'number' && !isNaN(confidence) && confidence > 0) {
+        badgesHtml += '<span class="ocr-metric-badge">Confidence: <strong>' + confidence.toFixed(1) + '%</strong></span>';
+      }
+      $('#ocr-metrics-row').html(badgesHtml);
+    }
+
+    function renderFileList() {
+      var $list = $('#ocr-file-list');
+      var $count = $('#ocr-file-count');
+      $count.text(items.length + (items.length === 1 ? ' image selected' : ' images selected'));
+
+      if (items.length === 0) {
+        $list.empty();
+        return;
+      }
+
+      var html = '';
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        var rotInfo = it.rotation ? ' · Rotated ' + it.rotation + '°' : '';
+        html += '<div class="pdf-file-item" data-id="' + it.id + '">';
+        html += '<span class="pdf-file-index">' + (i + 1) + '</span>';
+        html += '<img class="pdf-file-thumb" src="' + it.url + '" alt="' + escapeHtml(it.name) + '" style="transform:rotate(' + (it.rotation || 0) + 'deg)">';
+        html += '<div class="pdf-file-meta">';
+        html += '<div class="pdf-file-name" title="' + escapeHtml(it.name) + '">' + escapeHtml(it.name) + '</div>';
+        html += '<div class="pdf-file-details">' + it.width + ' × ' + it.height + ' px · ' + formatBytes(it.size) + rotInfo + '</div>';
+        html += '</div>';
+        html += '<div class="pdf-file-actions">';
+        html += '<button type="button" class="pdf-icon-btn js-ocr-rot-left" data-idx="' + i + '" title="Rotate Left 90°">↶</button>';
+        html += '<button type="button" class="pdf-icon-btn js-ocr-rot-right" data-idx="' + i + '" title="Rotate Right 90°">↷</button>';
+        html += '<button type="button" class="pdf-icon-btn js-ocr-move-up" data-idx="' + i + '" title="Move Up"' + (i === 0 ? ' disabled' : '') + '>↑</button>';
+        html += '<button type="button" class="pdf-icon-btn js-ocr-move-down" data-idx="' + i + '" title="Move Down"' + (i === items.length - 1 ? ' disabled' : '') + '>↓</button>';
+        html += '<button type="button" class="pdf-icon-btn danger js-ocr-remove" data-idx="' + i + '" title="Remove">×</button>';
+        html += '</div>';
+        html += '</div>';
+      }
+      $list.html(html);
+    }
+
+    function runOcr() {
+      var $statusWrap = $('#ocr-status-wrap');
+      var $textarea = $('#ocr-output-text');
+
+      if (items.length === 0) {
+        ocrJobId++;
+        lastConfidence = null;
+        $statusWrap.html(
+          '<div class="pdf-status-bar"><div class="pdf-status-header">' +
+          '<div class="pdf-status-text">Drop, select, or paste (Ctrl+V) one or more images to extract text.</div>' +
+          '</div></div>'
+        );
+        $textarea.val('');
+        updateDownloadAndMetrics('', null);
+        return;
+      }
+
+      var jobId = ++ocrJobId;
+      var lang = $('#ocr-lang').val() || 'eng';
+      var preprocessMode = $('#ocr-preprocess').val() || 'none';
+      var whitespaceMode = $('#ocr-whitespace').val() || 'preserve';
+      var separatorMode = $('#ocr-separator').val() || 'newline';
+      var total = items.length;
+      var rawResults = [];
+
+      function renderProgress(message, pct) {
+        if (jobId !== ocrJobId) return;
+        var clamped = Math.max(4, Math.min(100, Math.round(pct || 5)));
+        $statusWrap.html(
+          '<div class="pdf-status-bar">' +
+          '<div class="pdf-status-header"><div class="pdf-status-text">' + escapeHtml(message) + '</div></div>' +
+          '<div class="pdf-progress-track"><div class="pdf-progress-fill" style="width:' + clamped + '%"></div></div>' +
+          '</div>'
+        );
+      }
+
+      renderProgress('Initializing OCR engine (' + lang + ')...', 8);
+
+      var chain = Promise.resolve();
+      var loopItem = function (idx) {
+        chain = chain.then(function () {
+          if (jobId !== ocrJobId) return;
+          var item = items[idx];
+          var basePct = (idx / total) * 100;
+          var slicePct = 100 / total;
+
+          renderProgress('Preparing image ' + (idx + 1) + ' of ' + total + ' (' + item.name + ')...', basePct + 5);
+          var canvas = buildOcrCanvas(item, preprocessMode);
+
+          return recognizeCanvas(canvas, lang, function (m) {
+            if (jobId !== ocrJobId || !m) return;
+            var statusStr = String(m.status || 'Processing');
+            var p = typeof m.progress === 'number' ? m.progress : 0;
+            var stepPct = basePct + p * slicePct;
+            var friendly = statusStr.charAt(0).toUpperCase() + statusStr.slice(1);
+            if (statusStr === 'recognizing text') {
+              friendly = 'Recognizing text in image ' + (idx + 1) + ' of ' + total + ' (' + Math.round(p * 100) + '%)';
+            } else if (statusStr.indexOf('loading') !== -1 || statusStr.indexOf('initializing') !== -1) {
+              friendly = friendly + ' (' + Math.round(p * 100) + '%)';
+            }
+            renderProgress(friendly + '...', stepPct);
+          }).then(function (res) {
+            if (jobId !== ocrJobId) return;
+            var data = (res && res.data) ? res.data : (res || {});
+            var formatted = formatOcrText(data.text || '', whitespaceMode);
+            rawResults.push({
+              filename: item.name,
+              text: formatted,
+              confidence: typeof data.confidence === 'number' ? data.confidence : 0
+            });
+          });
+        });
+      };
+
+      for (var i = 0; i < total; i++) {
+        loopItem(i);
+      }
+
+      chain.then(function () {
+        if (jobId !== ocrJobId) return;
+        var combined = combineOcrResults(rawResults, separatorMode);
+        lastConfidence = combined.averageConfidence;
+
+        $textarea.val(combined.text);
+        var statusMsg = combined.text
+          ? ('OCR Complete · ' + total + (total === 1 ? ' image' : ' images') + ' processed')
+          : 'OCR Complete · No readable text detected in the image';
+
+        $statusWrap.html(
+          '<div class="pdf-status-bar">' +
+          '<div class="pdf-status-header">' +
+          '<div class="pdf-status-text">' + escapeHtml(statusMsg) + '</div>' +
+          '<div class="pdf-toolbar-actions">' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-ocr-text">Copy Text</button>' +
+          '<button type="button" class="btn btn-execute btn-sm" id="btn-download-ocr-txt">Download .TXT</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="ocr-metrics-row" id="ocr-metrics-row"></div>' +
+          '</div>'
+        );
+
+        updateDownloadAndMetrics(combined.text, lastConfidence);
+      }).catch(function (err) {
+        if (jobId !== ocrJobId) return;
+        $statusWrap.html(
+          '<div class="alert"><strong class="text-error">OCR Failed:</strong> ' +
+          escapeHtml(err && err.message ? err.message : String(err)) +
+          '</div>'
+        );
+      });
+    }
+
+    function addFiles(fileList) {
+      if (!fileList || !fileList.length) return;
+      var files = Array.prototype.slice.call(fileList).filter(function (f) {
+        return f && (/^image\//i.test(f.type) || /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.name || ''));
+      });
+      if (files.length === 0) {
+        if (window.showMessage) showMessage('Please select valid image files (JPG, PNG, WebP, BMP).', true);
+        return;
+      }
+
+      Promise.all(files.map(loadImageFromFile)).then(function (loaded) {
+        for (var i = 0; i < loaded.length; i++) {
+          loaded[i].id = nextId++;
+          loaded[i].rotation = 0;
+          items.push(loaded[i]);
+        }
+        renderFileList();
+        if ($('#auto-update').prop('checked')) {
+          runOcr();
+        }
+      }).catch(function (err) {
+        if (window.showMessage) showMessage(err && err.message ? err.message : 'Failed to load image', true);
+      });
+    }
+
+    $('#ocr-dropzone').on('dragover', function (e) {
+      e.preventDefault();
+      $(this).addClass('hover');
+    }).on('dragleave', function () {
+      $(this).removeClass('hover');
+    }).on('drop', function (e) {
+      e.preventDefault();
+      $(this).removeClass('hover');
+      var dt = e.originalEvent && e.originalEvent.dataTransfer;
+      if (dt && dt.files) addFiles(dt.files);
+    });
+
+    $('#ocr-file-input').on('change', function () {
+      addFiles(this.files);
+      this.value = '';
+    });
+
+    $('#btn-ocr-add').on('click', function () {
+      $('#ocr-file-input').trigger('click');
+    });
+
+    $('#btn-ocr-clear').on('click', function () {
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].url) URL.revokeObjectURL(items[i].url);
+      }
+      items = [];
+      renderFileList();
+      runOcr();
+    });
+
+    $('#btn-ocr-paste').on('click', function () {
+      if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+        navigator.clipboard.read().then(function (clipItems) {
+          var pastedFiles = [];
+          var pChain = Promise.resolve();
+          clipItems.forEach(function (clipItem) {
+            var imgType = (clipItem.types || []).find(function (t) { return /^image\//i.test(t); });
+            if (imgType) {
+              pChain = pChain.then(function () {
+                return clipItem.getType(imgType).then(function (blob) {
+                  var ext = imgType.split('/')[1] || 'png';
+                  var file = new File([blob], 'clipboard-' + Date.now() + '.' + ext, { type: imgType });
+                  pastedFiles.push(file);
+                });
+              });
+            }
+          });
+          return pChain.then(function () {
+            if (pastedFiles.length > 0) {
+              addFiles(pastedFiles);
+            } else if (window.showMessage) {
+              showMessage('No image found in clipboard. Copy an image or screenshot and press Ctrl+V.', true);
+            }
+          });
+        }).catch(function () {
+          if (window.showMessage) showMessage('Press Ctrl+V (or Cmd+V) anywhere on this page to paste an image from clipboard.');
+        });
+      } else if (window.showMessage) {
+        showMessage('Press Ctrl+V (or Cmd+V) anywhere on this page to paste an image from clipboard.');
+      }
+    });
+
+    $(document).on('paste', function (e) {
+      if ($(e.target).is('input, textarea')) return;
+      var cd = e.originalEvent && e.originalEvent.clipboardData;
+      if (!cd || !cd.items) return;
+      var pasted = [];
+      for (var i = 0; i < cd.items.length; i++) {
+        var item = cd.items[i];
+        if (item.kind === 'file' && /^image\//i.test(item.type)) {
+          var blob = item.getAsFile();
+          if (blob) {
+            var ext = (item.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+            var namedFile = new File([blob], 'pasted-image-' + Date.now() + '-' + (i + 1) + '.' + ext, { type: item.type });
+            pasted.push(namedFile);
+          }
+        }
+      }
+      if (pasted.length > 0) {
+        e.preventDefault();
+        addFiles(pasted);
+        if (window.showMessage) showMessage('Image pasted from clipboard');
+      }
+    });
+
+    $('#ocr-file-list').on('click', '.js-ocr-rot-left', function () {
+      var idx = Number($(this).attr('data-idx'));
+      if (items[idx]) {
+        items[idx].rotation = ((items[idx].rotation || 0) + 270) % 360;
+        renderFileList();
+        if ($('#auto-update').prop('checked')) runOcr();
+      }
+    });
+
+    $('#ocr-file-list').on('click', '.js-ocr-rot-right', function () {
+      var idx = Number($(this).attr('data-idx'));
+      if (items[idx]) {
+        items[idx].rotation = ((items[idx].rotation || 0) + 90) % 360;
+        renderFileList();
+        if ($('#auto-update').prop('checked')) runOcr();
+      }
+    });
+
+    $('#ocr-file-list').on('click', '.js-ocr-move-up', function () {
+      var idx = Number($(this).attr('data-idx'));
+      if (idx > 0 && idx < items.length) {
+        var tmp = items[idx - 1];
+        items[idx - 1] = items[idx];
+        items[idx] = tmp;
+        renderFileList();
+        if ($('#auto-update').prop('checked')) runOcr();
+      }
+    });
+
+    $('#ocr-file-list').on('click', '.js-ocr-move-down', function () {
+      var idx = Number($(this).attr('data-idx'));
+      if (idx >= 0 && idx < items.length - 1) {
+        var tmp = items[idx + 1];
+        items[idx + 1] = items[idx];
+        items[idx] = tmp;
+        renderFileList();
+        if ($('#auto-update').prop('checked')) runOcr();
+      }
+    });
+
+    $('#ocr-file-list').on('click', '.js-ocr-remove', function () {
+      var idx = Number($(this).attr('data-idx'));
+      if (idx >= 0 && idx < items.length) {
+        if (items[idx].url) URL.revokeObjectURL(items[idx].url);
+        items.splice(idx, 1);
+        renderFileList();
+        if ($('#auto-update').prop('checked')) runOcr();
+      }
+    });
+
+    $('.js-pdf-option').on('change', function () {
+      if ($('#auto-update').prop('checked') && items.length > 0) {
+        runOcr();
+      }
+    });
+
+    $('#ocr-output-filename').on('input change', function () {
+      updateDownloadAndMetrics($('#ocr-output-text').val() || '', lastConfidence);
+    });
+
+    $('#ocr-output-text').on('input', function () {
+      updateDownloadAndMetrics($(this).val() || '', lastConfidence);
+    });
+
+    $('#output').on('click', '#btn-copy-ocr-text', function () {
+      var txt = $('#ocr-output-text').val() || '';
+      if (!txt) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () {
+          if (window.showMessage) showMessage('Extracted text copied');
+        });
+      } else {
+        $('#ocr-output-text').trigger('select');
+        document.execCommand('copy');
+        if (window.showMessage) showMessage('Extracted text copied');
+      }
+    });
+
+    $('#output').on('click', '#btn-download-ocr-txt', function () {
+      var txt = $('#ocr-output-text').val() || '';
+      if (!txt) {
+        if (window.showMessage) showMessage('No extracted text to download.', true);
+        return;
+      }
+      var outFilename = ($('#ocr-output-filename').val() || 'extracted-text.txt').trim() || 'extracted-text.txt';
+      if (!/\.(txt|md|log|csv|json)$/i.test(outFilename)) {
+        outFilename += '.txt';
+      }
+      var bytes = typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(txt)
+        : stringToAsciiBytes(txt);
+      triggerBlobDownload(bytes, outFilename, 'text/plain;charset=utf-8');
+    });
+
+    runOcr();
+    return runOcr;
+  }
+
   var api = {
     computePageLayout: computePageLayout,
     buildPdfFromJpegs: buildPdfFromJpegs,
@@ -1204,10 +1828,15 @@
     crc32: crc32,
     parsePageRange: parsePageRange,
     drawWatermark: drawWatermark,
+    preprocessOcrPixels: preprocessOcrPixels,
+    formatOcrText: formatOcrText,
+    computeTextMetrics: computeTextMetrics,
+    combineOcrResults: combineOcrResults,
     formatBytes: formatBytes,
     initJpgToPdf: initJpgToPdf,
     initPdfToJpg: initPdfToJpg,
-    initWatermark: initWatermark
+    initWatermark: initWatermark,
+    initImageToText: initImageToText
   };
 
   if (typeof window !== 'undefined') {

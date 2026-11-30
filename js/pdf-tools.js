@@ -1825,6 +1825,7 @@
   // 5. IMAGE TO MERMAID DIAGRAM GENERATOR & CONTROLLER
   // ============================================================================
   var EDGE_LABEL_REGEX = /^(yes|no|ya|tidak|true|false|valid|invalid|success|fail|failed|error|ok|retry|next|approved|rejected|pass|timeout)$/i;
+  var VALID_SHORT_WORDS = /^(no|ok|ya|id|db|ui|ai|qa|go|up|in|on|to|or|if|is)$/i;
 
   function sanitizeMermaidLabel(text) {
     var clean = String(text == null ? '' : text)
@@ -1834,6 +1835,730 @@
       .replace(/[<>]/g, '')
       .trim();
     return clean || 'Step';
+  }
+
+  function isLikelyOcrNoiseText(str) {
+    var s = String(str == null ? '' : str).trim();
+    if (!s) return true;
+    var alnum = s.replace(/[^a-zA-Z0-9]/g, '');
+    if (!alnum) return true;
+    if (alnum.length === 1) return true;
+    if (alnum.length === 2 && !VALID_SHORT_WORDS.test(alnum)) return true;
+    return false;
+  }
+
+  function analyzeSequenceDiagramPixels(rgba, W, H) {
+    if (!rgba || !W || !H || W < 40 || H < 40) {
+      return { isSequenceDiagram: false };
+    }
+
+    var lumSum = 0;
+    var sampleCount = 0;
+    var stepY = Math.max(4, Math.floor(H / 24));
+    var stepX = Math.max(4, Math.floor(W / 24));
+    for (var sy = 6; sy < H - 6; sy += stepY) {
+      for (var sx = 6; sx < W - 6; sx += stepX) {
+        var sIdx = (sy * W + sx) * 4;
+        lumSum += 0.299 * rgba[sIdx] + 0.587 * rgba[sIdx + 1] + 0.114 * rgba[sIdx + 2];
+        sampleCount++;
+      }
+    }
+    var avgBgLum = lumSum / Math.max(1, sampleCount);
+    var isDarkBg = avgBgLum < 128;
+
+    var ink = new Uint8Array(W * H);
+    for (var p = 0; p < W * H; p++) {
+      var lum = 0.299 * rgba[p * 4] + 0.587 * rgba[p * 4 + 1] + 0.114 * rgba[p * 4 + 2];
+      if (isDarkBg ? (lum > avgBgLum + 44) : (lum < avgBgLum - 44)) {
+        ink[p] = 1;
+      }
+    }
+
+    // 1. Detect horizontal line segments
+    var hSegs = [];
+    for (var y = 6; y < H - 6; y++) {
+      var runStart = -1;
+      for (var x = 6; x < W - 6; x++) {
+        if (ink[y * W + x]) {
+          if (runStart === -1) runStart = x;
+        } else if (runStart !== -1) {
+          var len = x - runStart;
+          if (len >= 38 && len < W * 0.88) {
+            hSegs.push({ y: y, x0: runStart, x1: x - 1, len: len });
+          }
+          runStart = -1;
+        }
+      }
+      if (runStart !== -1) {
+        var endLen = (W - 6) - runStart;
+        if (endLen >= 38 && endLen < W * 0.88) {
+          hSegs.push({ y: y, x0: runStart, x1: W - 7, len: endLen });
+        }
+      }
+    }
+
+    var mergedH = [];
+    for (var hs = 0; hs < hSegs.length; hs++) {
+      var seg = hSegs[hs];
+      var foundH = false;
+      for (var mh = 0; mh < mergedH.length; mh++) {
+        var ex = mergedH[mh];
+        if (Math.abs(ex.y - seg.y) <= 2 && Math.abs(ex.x0 - seg.x0) <= 6 && Math.abs(ex.x1 - seg.x1) <= 6) {
+          foundH = true;
+          break;
+        }
+      }
+      if (!foundH) mergedH.push({ y: seg.y, x0: seg.x0, x1: seg.x1, len: seg.len });
+    }
+
+    // 2. Detect closed rectangular boxes
+    var allBoxes = [];
+    for (var i = 0; i < mergedH.length; i++) {
+      for (var j = i + 1; j < mergedH.length; j++) {
+        var top = mergedH[i];
+        var bot = mergedH[j];
+        var dy = bot.y - top.y;
+        if (dy >= 20 && dy <= 110 && Math.abs(top.x0 - bot.x0) <= 6 && Math.abs(top.x1 - bot.x1) <= 6 && top.len <= W * 0.45) {
+          var leftInk = 0;
+          var rightInk = 0;
+          for (var by = top.y; by <= bot.y; by++) {
+            if (ink[by * W + top.x0] || ink[by * W + top.x0 + 1] || ink[by * W + top.x0 - 1]) leftInk++;
+            if (ink[by * W + top.x1] || ink[by * W + top.x1 + 1] || ink[by * W + top.x1 - 1]) rightInk++;
+          }
+          if (leftInk >= dy * 0.65 && rightInk >= dy * 0.65) {
+            var bx0 = Math.min(top.x0, bot.x0);
+            var bx1 = Math.max(top.x1, bot.x1);
+            allBoxes.push({
+              x0: bx0,
+              y0: top.y,
+              x1: bx1,
+              y1: bot.y,
+              w: bx1 - bx0,
+              h: dy,
+              cx: Math.round((bx0 + bx1) / 2),
+              cy: Math.round((top.y + bot.y) / 2)
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    allBoxes.sort(function (a, b) { return a.y0 - b.y0; });
+    var participantBoxes = [];
+    if (allBoxes.length >= 2) {
+      var topY = allBoxes[0].y0;
+      var topH = allBoxes[0].h;
+      for (var ab = 0; ab < allBoxes.length; ab++) {
+        if (Math.abs(allBoxes[ab].y0 - topY) <= Math.max(20, topH * 0.5)) {
+          participantBoxes.push(allBoxes[ab]);
+        }
+      }
+      participantBoxes.sort(function (a, b) { return a.x0 - b.x0; });
+    }
+
+    var lifelineMatches = 0;
+    for (var pbIdx = 0; pbIdx < participantBoxes.length; pbIdx++) {
+      var pb = participantBoxes[pbIdx];
+      var vHits = 0;
+      var checkStart = pb.y1 + 4;
+      var checkEnd = Math.min(H - 12, pb.y1 + Math.round((H - pb.y1) * 0.75));
+      for (var cy = checkStart; cy <= checkEnd; cy++) {
+        var hasColInk = false;
+        for (var dx = -7; dx <= 7; dx++) {
+          var cxCol = pb.cx + dx;
+          if (cxCol >= 0 && cxCol < W && ink[cy * W + cxCol]) {
+            hasColInk = true;
+            break;
+          }
+        }
+        if (hasColInk) vHits++;
+      }
+      if (checkEnd > checkStart && vHits >= (checkEnd - checkStart) * 0.25) {
+        lifelineMatches++;
+      }
+    }
+
+    var isSequenceDiagram = participantBoxes.length >= 2 && lifelineMatches >= Math.ceil(participantBoxes.length * 0.6);
+    if (!isSequenceDiagram) {
+      return {
+        isSequenceDiagram: false,
+        isDarkBg: isDarkBg,
+        avgBgLum: avgBgLum,
+        allBoxes: allBoxes
+      };
+    }
+
+    var lifelines = participantBoxes.map(function (b) { return b.cx; });
+    var minY = 0;
+    for (var pi = 0; pi < participantBoxes.length; pi++) {
+      if (participantBoxes[pi].y1 + 8 > minY) minY = participantBoxes[pi].y1 + 8;
+    }
+
+    // 3. Scan for horizontal arrows and self-loop arms below participantBoxes
+    var rawArrows = [];
+    var rawSelfArms = [];
+
+    for (var ay = minY; ay < H - 12; ay++) {
+      var intervalStates = [];
+      for (var k = 0; k < lifelines.length - 1; k++) {
+        var xStart = lifelines[k] + 10;
+        var xEnd = lifelines[k + 1] - 10;
+        var span = Math.max(1, xEnd - xStart);
+        var inkCount = 0;
+        var transitions = 0;
+        var prev = 0;
+        var maxGap = 0;
+        var currGap = 0;
+        for (var ax = xStart; ax <= xEnd; ax++) {
+          var v = ink[ay * W + ax];
+          if (v) {
+            inkCount++;
+            if (!prev) transitions++;
+            if (currGap > maxGap) maxGap = currGap;
+            currGap = 0;
+          } else {
+            currGap++;
+          }
+          prev = v;
+        }
+        if (currGap > maxGap) maxGap = currGap;
+        var ratio = inkCount / span;
+        if (ratio >= 0.84 && maxGap <= 6) {
+          intervalStates.push('solid');
+        } else if (ratio >= 0.35 && ratio <= 0.80 && transitions >= 8 && maxGap <= 16) {
+          intervalStates.push('dashed');
+        } else {
+          intervalStates.push(null);
+        }
+      }
+
+      var idxK = 0;
+      while (idxK < intervalStates.length) {
+        var st = intervalStates[idxK];
+        if (!st) {
+          idxK++;
+          continue;
+        }
+        var endK = idxK;
+        while (endK + 1 < intervalStates.length && intervalStates[endK + 1] === st) {
+          endK++;
+        }
+        var leftLL = idxK;
+        var rightLL = endK + 1;
+
+        // Exclude outer frame border lines that continue outside [lifelines[leftLL], lifelines[rightLL]]
+        var leftOverflow = 0;
+        var rightOverflow = 0;
+        var leftCheckStart = Math.max(2, lifelines[leftLL] - 26);
+        var leftCheckEnd = Math.max(2, lifelines[leftLL] - 9);
+        for (var lx = leftCheckStart; lx <= leftCheckEnd; lx++) {
+          if (ink[ay * W + lx]) leftOverflow++;
+        }
+        var rightCheckStart = Math.min(W - 3, lifelines[rightLL] + 9);
+        var rightCheckEnd = Math.min(W - 3, lifelines[rightLL] + 26);
+        for (var rx = rightCheckStart; rx <= rightCheckEnd; rx++) {
+          if (ink[ay * W + rx]) rightOverflow++;
+        }
+
+        if (leftOverflow <= 4 && rightOverflow <= 4) {
+          var xLeftTip = lifelines[leftLL] + 6;
+          var xRightTip = lifelines[rightLL] - 6;
+          var leftWings = 0;
+          var rightWings = 0;
+          for (var wdy = -6; wdy <= 6; wdy++) {
+            if (Math.abs(wdy) <= 1) continue;
+            for (var wdx = 0; wdx <= 12; wdx++) {
+              if (ink[(ay + wdy) * W + (xLeftTip + wdx)]) leftWings++;
+              if (ink[(ay + wdy) * W + (xRightTip - wdx)]) rightWings++;
+            }
+          }
+          var dir = rightWings >= leftWings ? 'right' : 'left';
+          rawArrows.push({
+            y: ay,
+            style: st,
+            fromIdx: dir === 'right' ? leftLL : rightLL,
+            toIdx: dir === 'right' ? rightLL : leftLL,
+            leftLL: leftLL,
+            rightLL: rightLL
+          });
+        }
+        idxK = endK + 1;
+      }
+
+      // Check self-loop horizontal arms
+      for (var lp = 0; lp < lifelines.length; lp++) {
+        var sx0 = lifelines[lp] + 6;
+        var sx1 = Math.min(W - 8, lifelines[lp] + 42);
+        var sRun = 0;
+        var sMaxRun = 0;
+        var lastInkX = sx0;
+        for (var sxCol = sx0; sxCol <= sx1; sxCol++) {
+          if (ink[ay * W + sxCol]) {
+            sRun++;
+            lastInkX = sxCol;
+            if (sRun > sMaxRun) sMaxRun = sRun;
+          } else {
+            sRun = 0;
+          }
+        }
+        var nextCheck = Math.min(W - 4, lastInkX + 14);
+        var afterInk = 0;
+        for (var ac = lastInkX + 2; ac <= nextCheck; ac++) {
+          if (ink[ay * W + ac]) afterInk++;
+        }
+        if (sMaxRun >= 16 && afterInk <= 2) {
+          rawSelfArms.push({ y: ay, llIdx: lp, rightX: lastInkX });
+        }
+      }
+    }
+
+    var horizArrows = [];
+    for (var ha = 0; ha < rawArrows.length; ha++) {
+      var cand = rawArrows[ha];
+      var dup = false;
+      for (var hd = 0; hd < horizArrows.length; hd++) {
+        var existingArrow = horizArrows[hd];
+        if (existingArrow.style === cand.style && existingArrow.leftLL === cand.leftLL && existingArrow.rightLL === cand.rightLL && Math.abs(existingArrow.y - cand.y) <= 6) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) horizArrows.push(cand);
+    }
+
+    var dedupArms = [];
+    for (var da = 0; da < rawSelfArms.length; da++) {
+      var arm = rawSelfArms[da];
+      var armDup = false;
+      for (var dd = 0; dd < dedupArms.length; dd++) {
+        if (dedupArms[dd].llIdx === arm.llIdx && Math.abs(dedupArms[dd].y - arm.y) <= 5) {
+          armDup = true;
+          break;
+        }
+      }
+      if (!armDup) dedupArms.push(arm);
+    }
+
+    var selfLoops = [];
+    var usedArms = {};
+    for (var s1 = 0; s1 < dedupArms.length; s1++) {
+      if (usedArms[s1]) continue;
+      for (var s2 = s1 + 1; s2 < dedupArms.length; s2++) {
+        if (usedArms[s2]) continue;
+        var a1 = dedupArms[s1];
+        var a2 = dedupArms[s2];
+        if (a1.llIdx !== a2.llIdx) continue;
+        var sdy = a2.y - a1.y;
+        if (sdy >= 18 && sdy <= 58 && Math.abs(a1.rightX - a2.rightX) <= 6) {
+          var midRx = Math.round((a1.rightX + a2.rightX) / 2);
+          var vInk = 0;
+          for (var vy = a1.y; vy <= a2.y; vy++) {
+            if (ink[vy * W + midRx] || ink[vy * W + midRx - 1] || ink[vy * W + midRx + 1]) vInk++;
+          }
+          if (vInk >= sdy * 0.72) {
+            usedArms[s1] = true;
+            usedArms[s2] = true;
+            selfLoops.push({
+              y: Math.round((a1.y + a2.y) / 2),
+              yTop: a1.y,
+              yBot: a2.y,
+              rightX: midRx,
+              style: 'self',
+              fromIdx: a1.llIdx,
+              toIdx: a1.llIdx,
+              leftLL: a1.llIdx,
+              rightLL: a1.llIdx
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    var allMessages = horizArrows.concat(selfLoops).sort(function (a, b) {
+      return a.y - b.y;
+    });
+
+    for (var mIdx = 0; mIdx < allMessages.length; mIdx++) {
+      var msg = allMessages[mIdx];
+      if (msg.style === 'self') {
+        var nextLLX = msg.fromIdx + 1 < lifelines.length ? (lifelines[msg.fromIdx + 1] - 12) : (W - 6);
+        msg.labelRect = {
+          x0: msg.rightX + 5,
+          y0: Math.max(minY, msg.yTop - 4),
+          x1: Math.min(W - 6, Math.min(nextLLX, msg.rightX + 165)),
+          y1: Math.min(H - 6, msg.yBot + 4)
+        };
+      } else {
+        msg.labelRect = {
+          x0: lifelines[msg.leftLL] + 15,
+          y0: Math.max(minY, msg.y - 23),
+          x1: lifelines[msg.rightLL] - 15,
+          y1: msg.y - 4
+        };
+      }
+    }
+
+    return {
+      isSequenceDiagram: true,
+      isDarkBg: isDarkBg,
+      avgBgLum: avgBgLum,
+      lifelines: lifelines,
+      participants: participantBoxes.map(function (b, idx) {
+        return {
+          index: idx,
+          cx: b.cx,
+          boxRect: b,
+          labelRect: {
+            x0: b.x0 + 5,
+            y0: b.y0 + 5,
+            x1: b.x1 - 5,
+            y1: b.y1 - 5
+          }
+        };
+      }),
+      messages: allMessages
+    };
+  }
+
+  function buildSequenceOcrSheetData(rgba, W, H, seqAnalysis) {
+    var scale = 3;
+    var padX = 32;
+    var rowGap = 32;
+    var regions = [];
+
+    for (var p = 0; p < seqAnalysis.participants.length; p++) {
+      regions.push({
+        kind: 'participant',
+        index: p,
+        rect: seqAnalysis.participants[p].labelRect
+      });
+    }
+    for (var m = 0; m < seqAnalysis.messages.length; m++) {
+      regions.push({
+        kind: 'message',
+        index: m,
+        rect: seqAnalysis.messages[m].labelRect
+      });
+    }
+
+    var isDarkBg = seqAnalysis.isDarkBg;
+    var avgBgLum = seqAnalysis.avgBgLum;
+    var lifelines = seqAnalysis.lifelines || [];
+    var preparedCrops = [];
+    var maxCropW = 80;
+    var totalSheetH = rowGap;
+
+    for (var idx = 0; idx < regions.length; idx++) {
+      var reg = regions[idx];
+      var rect = reg.rect;
+      var rw = Math.max(4, rect.x1 - rect.x0 + 1);
+      var rh = Math.max(4, rect.y1 - rect.y0 + 1);
+
+      var fullGray = new Float32Array(rw * rh);
+      var minInkX = rw, maxInkX = -1, minInkY = rh, maxInkY = -1;
+
+      for (var cy = 0; cy < rh; cy++) {
+        var srcY = Math.min(H - 1, Math.max(0, rect.y0 + cy));
+        for (var cx = 0; cx < rw; cx++) {
+          var srcX = Math.min(W - 1, Math.max(0, rect.x0 + cx));
+
+          var isLifelineDash = false;
+          for (var ll = 0; ll < lifelines.length; ll++) {
+            if (Math.abs(srcX - lifelines[ll]) <= 2 && srcX > 1 && srcX < W - 2) {
+              var pLeft = (srcY * W + (srcX - 1)) * 4;
+              var pRight = (srcY * W + (srcX + 1)) * 4;
+              var lumL = 0.299 * rgba[pLeft] + 0.587 * rgba[pLeft + 1] + 0.114 * rgba[pLeft + 2];
+              var lumR = 0.299 * rgba[pRight] + 0.587 * rgba[pRight + 1] + 0.114 * rgba[pRight + 2];
+              var inkL = isDarkBg ? (lumL > avgBgLum + 44) : (lumL < avgBgLum - 44);
+              var inkR = isDarkBg ? (lumR > avgBgLum + 44) : (lumR < avgBgLum - 44);
+              if (!inkL && !inkR) {
+                isLifelineDash = true;
+              }
+            }
+          }
+
+          if (isLifelineDash) {
+            fullGray[cy * rw + cx] = 255;
+            continue;
+          }
+
+          var pIdx = (srcY * W + srcX) * 4;
+          var lum = 0.299 * rgba[pIdx] + 0.587 * rgba[pIdx + 1] + 0.114 * rgba[pIdx + 2];
+          var delta = isDarkBg ? Math.max(0, lum - avgBgLum) : Math.max(0, avgBgLum - lum);
+          var g = 255;
+          if (delta > 16) {
+            g = Math.max(0, Math.min(255, Math.round(255 - delta * 1.55)));
+          }
+          fullGray[cy * rw + cx] = g;
+          if (delta > 45) {
+            if (cx < minInkX) minInkX = cx;
+            if (cx > maxInkX) maxInkX = cx;
+            if (cy < minInkY) minInkY = cy;
+            if (cy > maxInkY) maxInkY = cy;
+          }
+        }
+      }
+
+      var tx0 = 0, ty0 = 0, tx1 = rw - 1, ty1 = rh - 1;
+      if (maxInkX >= minInkX && maxInkY >= minInkY) {
+        tx0 = Math.max(0, minInkX - 3);
+        tx1 = Math.min(rw - 1, maxInkX + 3);
+        ty0 = Math.max(0, minInkY - 2);
+        ty1 = Math.min(rh - 1, maxInkY + 2);
+      }
+
+      var tw = Math.max(4, tx1 - tx0 + 1);
+      var th = Math.max(4, ty1 - ty0 + 1);
+      var trimmedGray = new Float32Array(tw * th);
+      for (var ty = 0; ty < th; ty++) {
+        for (var tx = 0; tx < tw; tx++) {
+          trimmedGray[ty * tw + tx] = fullGray[(ty0 + ty) * rw + (tx0 + tx)];
+        }
+      }
+
+      if (tw * scale > maxCropW) maxCropW = tw * scale;
+      totalSheetH += th * scale + rowGap;
+
+      preparedCrops.push({
+        kind: reg.kind,
+        index: reg.index,
+        tw: tw,
+        th: th,
+        gray: trimmedGray
+      });
+    }
+
+    var sheetW = maxCropW + padX * 2;
+    var sheetH = Math.max(80, totalSheetH);
+    var sheetRgba = new Uint8ClampedArray(sheetW * sheetH * 4);
+    for (var fillIdx = 0; fillIdx < sheetRgba.length; fillIdx++) {
+      sheetRgba[fillIdx] = 255;
+    }
+
+    var bands = [];
+    var currY = Math.floor(rowGap / 2);
+
+    for (var cIdx = 0; cIdx < preparedCrops.length; cIdx++) {
+      var crop = preparedCrops[cIdx];
+      var crw = crop.tw;
+      var crh = crop.th;
+      var cropGray = crop.gray;
+      var dstW = crw * scale;
+      var dstH = crh * scale;
+
+      for (var dy = 0; dy < dstH; dy++) {
+        var fy = (dy + 0.5) / scale - 0.5;
+        var iy0 = Math.max(0, Math.min(crh - 1, Math.floor(fy)));
+        var iy1 = Math.max(0, Math.min(crh - 1, iy0 + 1));
+        var wy = fy - Math.floor(fy);
+        if (fy < 0) wy = 0;
+
+        for (var dx = 0; dx < dstW; dx++) {
+          var fx = (dx + 0.5) / scale - 0.5;
+          var ix0 = Math.max(0, Math.min(crw - 1, Math.floor(fx)));
+          var ix1 = Math.max(0, Math.min(crw - 1, ix0 + 1));
+          var wx = fx - Math.floor(fx);
+          if (fx < 0) wx = 0;
+
+          var v00 = cropGray[iy0 * crw + ix0];
+          var v10 = cropGray[iy0 * crw + ix1];
+          var v01 = cropGray[iy1 * crw + ix0];
+          var v11 = cropGray[iy1 * crw + ix1];
+          var topVal = v00 * (1 - wx) + v10 * wx;
+          var botVal = v01 * (1 - wx) + v11 * wx;
+          var interp = topVal * (1 - wy) + botVal * wy;
+
+          var outG = interp < 175 ? Math.max(0, Math.round((interp / 175) * 90)) : 255;
+          var outPos = ((currY + dy) * sheetW + (padX + dx)) * 4;
+          sheetRgba[outPos] = outG;
+          sheetRgba[outPos + 1] = outG;
+          sheetRgba[outPos + 2] = outG;
+          sheetRgba[outPos + 3] = 255;
+        }
+      }
+
+      bands.push({
+        kind: crop.kind,
+        index: crop.index,
+        y0: currY,
+        y1: currY + dstH
+      });
+
+      currY += dstH + rowGap;
+    }
+
+    return {
+      width: sheetW,
+      height: sheetH,
+      rgba: sheetRgba,
+      bands: bands
+    };
+  }
+
+  function mapOcrToSequenceBands(ocrData, bands) {
+    var data = ocrData || {};
+    var lines = Array.isArray(data.lines) ? data.lines : [];
+    var bandTexts = bands.map(function () { return []; });
+
+    if (lines.length > 0) {
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i] || {};
+        var txt = cleanOcrSegmentText(ln.text);
+        if (!txt) continue;
+        var b = ln.bbox || {};
+        var cy = ((Number(b.y0) || 0) + (Number(b.y1) || 0)) / 2;
+        var bestBand = -1;
+        var bestDist = Infinity;
+        for (var k = 0; k < bands.length; k++) {
+          var band = bands[k];
+          if (cy >= band.y0 - 14 && cy <= band.y1 + 14) {
+            var mid = (band.y0 + band.y1) / 2;
+            var d = Math.abs(cy - mid);
+            if (d < bestDist) {
+              bestDist = d;
+              bestBand = k;
+            }
+          }
+        }
+        if (bestBand !== -1) {
+          bandTexts[bestBand].push({ x0: Number(b.x0) || 0, text: txt });
+        }
+      }
+    } else if (data.text) {
+      var rawLines = String(data.text).replace(/\r\n?/g, '\n').split('\n').map(cleanOcrSegmentText).filter(Boolean);
+      for (var r = 0; r < Math.min(rawLines.length, bands.length); r++) {
+        bandTexts[r].push({ x0: 0, text: rawLines[r] });
+      }
+    }
+
+    return bandTexts.map(function (arr) {
+      arr.sort(function (a, b) { return a.x0 - b.x0; });
+      return arr.map(function (item) { return item.text; }).join(' ').trim();
+    });
+  }
+
+  function buildSequenceMermaidFromAnalysis(seqAnalysis, bandTexts, options) {
+    var opts = options || {};
+    var pCount = seqAnalysis.participants.length;
+    var mCount = seqAnalysis.messages.length;
+    var outLines = ['sequenceDiagram'];
+    var participantIds = [];
+    var usedIds = {};
+
+    for (var p = 0; p < pCount; p++) {
+      var rawP = (bandTexts && bandTexts[p]) ? bandTexts[p] : ('Participant_' + (p + 1));
+      var cleanP = sanitizeMermaidLabel(rawP).replace(/^[:;]\s+/, ':').replace(/^;/, ':');
+      // Generate clean Mermaid identifier from participant name (e.g. ":brilink" -> "brilink")
+      var baseId = cleanP.replace(/^:+/, '').replace(/[^a-zA-Z0-9_]/g, '');
+      if (!baseId || /^[0-9]/.test(baseId)) {
+        baseId = 'P' + (p + 1);
+      }
+      var finalId = baseId;
+      var suffix = 2;
+      while (usedIds[finalId]) {
+        finalId = baseId + '_' + (suffix++);
+      }
+      usedIds[finalId] = true;
+      participantIds.push(finalId);
+
+      if (cleanP !== finalId) {
+        outLines.push('  participant ' + finalId + ' as ' + cleanP);
+      } else {
+        outLines.push('  participant ' + finalId);
+      }
+    }
+
+    for (var m = 0; m < mCount; m++) {
+      var msg = seqAnalysis.messages[m];
+      var fromId = participantIds[msg.fromIdx] || participantIds[0];
+      var toId = participantIds[msg.toIdx] || participantIds[0];
+      var rawMsg = (bandTexts && bandTexts[pCount + m]) ? bandTexts[pCount + m] : '';
+      var cleanMsg = sanitizeMermaidLabel(rawMsg || (msg.style === 'dashed' ? 'response' : 'request'));
+      var arrow = msg.style === 'dashed' ? '-->>' : '->>';
+      outLines.push('  ' + fromId + arrow + toId + ': ' + cleanMsg);
+    }
+
+    return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+  }
+
+  function cleanDiagramPixelsForOcr(rgba, W, H) {
+    if (!rgba || !W || !H) return rgba;
+    var lumSum = 0;
+    var sampleCount = 0;
+    var stepY = Math.max(4, Math.floor(H / 20));
+    var stepX = Math.max(4, Math.floor(W / 20));
+    for (var sy = 4; sy < H - 4; sy += stepY) {
+      for (var sx = 4; sx < W - 4; sx += stepX) {
+        var sIdx = (sy * W + sx) * 4;
+        lumSum += 0.299 * rgba[sIdx] + 0.587 * rgba[sIdx + 1] + 0.114 * rgba[sIdx + 2];
+        sampleCount++;
+      }
+    }
+    var avgBgLum = lumSum / Math.max(1, sampleCount);
+    var isDarkBg = avgBgLum < 128;
+
+    // Normalize to dark ink on white background
+    var gray = new Uint8Array(W * H);
+    var ink = new Uint8Array(W * H);
+    for (var i = 0; i < W * H; i++) {
+      var lum = 0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2];
+      var delta = isDarkBg ? Math.max(0, lum - avgBgLum) : Math.max(0, avgBgLum - lum);
+      if (delta > 38) {
+        ink[i] = 1;
+        gray[i] = Math.max(0, Math.min(255, Math.round(255 - delta * 1.5)));
+      } else {
+        gray[i] = 255;
+      }
+    }
+
+    var toErase = new Uint8Array(W * H);
+
+    // Mark long horizontal lines (run >= 26px)
+    for (var y = 0; y < H; y++) {
+      var runStart = -1;
+      for (var x = 0; x < W; x++) {
+        if (ink[y * W + x]) {
+          if (runStart === -1) runStart = x;
+        } else if (runStart !== -1) {
+          if (x - runStart >= 26) {
+            for (var ex = runStart; ex < x; ex++) toErase[y * W + ex] = 1;
+          }
+          runStart = -1;
+        }
+      }
+      if (runStart !== -1 && W - runStart >= 26) {
+        for (var ex2 = runStart; ex2 < W; ex2++) toErase[y * W + ex2] = 1;
+      }
+    }
+
+    // Mark long vertical lines (run >= 20px)
+    for (var vx = 0; vx < W; vx++) {
+      var vStart = -1;
+      for (var vy = 0; vy < H; vy++) {
+        if (ink[vy * W + vx]) {
+          if (vStart === -1) vStart = vy;
+        } else if (vStart !== -1) {
+          if (vy - vStart >= 20) {
+            for (var ey = vStart; ey < vy; ey++) toErase[ey * W + vx] = 1;
+          }
+          vStart = -1;
+        }
+      }
+      if (vStart !== -1 && H - vStart >= 20) {
+        for (var ey2 = vStart; ey2 < H; ey2++) toErase[ey2 * W + vx] = 1;
+      }
+    }
+
+    for (var p = 0; p < W * H; p++) {
+      var outVal = toErase[p] ? 255 : gray[p];
+      rgba[p * 4] = outVal;
+      rgba[p * 4 + 1] = outVal;
+      rgba[p * 4 + 2] = outVal;
+      rgba[p * 4 + 3] = 255;
+    }
+    return rgba;
   }
 
   function formatMermaidNodeDef(id, label, nodeStyle) {
@@ -1868,11 +2593,17 @@
   }
 
   function cleanOcrSegmentText(str) {
-    return String(str == null ? '' : str)
+    var s = String(str == null ? '' : str)
       .replace(/^[\s|¦_~•·▪▸►▼▲\-–—=+*]+/, '')
       .replace(/[\s|¦_~•·▪▸►▼▲\-–—=+*]+$/, '')
       .replace(/\s+/g, ' ')
       .trim();
+    // Strip flanking vertical-bar single-character artifacts (e.g. "i request info kuota H")
+    var flankMatch = s.match(/^[iIlH1|]\s+(.{4,}?)\s+[iIlH1|]$/);
+    if (flankMatch) {
+      s = flankMatch[1].trim();
+    }
+    return s;
   }
 
   function extractRawBoxesFromOcr(ocrData) {
@@ -1976,7 +2707,7 @@
     }
 
     expanded = expanded.filter(function (item) {
-      return item.text && item.text.length > 0 && /[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF]/.test(item.text);
+      return item.text && item.text.length > 0 && !isLikelyOcrNoiseText(item.text) && /[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF]/.test(item.text);
     });
 
     for (var k = 0; k < expanded.length; k++) {
@@ -2463,15 +3194,18 @@
       $('#mermaid-api-key').val(savedApiKey);
     }
 
-    function buildPreprocessedCanvas(item, preprocessMode) {
+    function buildPreprocessedCanvas(item, preprocessMode, useDiagramCleanup) {
       var rot = ((item.rotation % 360) + 360) % 360;
       var swap = rot === 90 || rot === 270;
-      var w = swap ? item.height : item.width;
-      var h = swap ? item.width : item.height;
+      var baseW = swap ? item.height : item.width;
+      var baseH = swap ? item.width : item.height;
+      var upscale = (useDiagramCleanup && baseH < 650) ? 2 : 1;
+      var w = Math.max(1, baseW * upscale);
+      var h = Math.max(1, baseH * upscale);
 
       var canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, w);
-      canvas.height = Math.max(1, h);
+      canvas.width = w;
+      canvas.height = h;
       var ctx = canvas.getContext('2d');
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -2481,12 +3215,15 @@
       if (rot !== 0) {
         ctx.rotate((rot * Math.PI) / 180);
       }
-      ctx.drawImage(item.img, -item.width / 2, -item.height / 2, item.width, item.height);
+      ctx.drawImage(item.img, (-item.width * upscale) / 2, (-item.height * upscale) / 2, item.width * upscale, item.height * upscale);
       ctx.restore();
 
+      var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       if (preprocessMode && preprocessMode !== 'none') {
-        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
         preprocessOcrPixels(imgData.data, preprocessMode);
+        ctx.putImageData(imgData, 0, 0);
+      } else if (useDiagramCleanup) {
+        cleanDiagramPixelsForOcr(imgData.data, canvas.width, canvas.height);
         ctx.putImageData(imgData, 0, 0);
       }
       return canvas;
@@ -2731,12 +3468,37 @@
 
     function applyGraphConversionFromCachedOcr() {
       if (!lastOcrData) return;
+      var rawDiagramType = $('#mermaid-diagram-type').val() || 'auto';
       var opts = {
-        diagramType: $('#mermaid-diagram-type').val() || 'flowchart',
+        diagramType: rawDiagramType === 'auto' ? 'flowchart' : rawDiagramType,
         direction: $('#mermaid-direction').val() || 'auto',
         nodeStyle: $('#mermaid-node-style').val() || 'auto',
         outputFormat: $('#mermaid-output-format').val() || 'raw'
       };
+
+      if (lastOcrData._seqAnalysis && (rawDiagramType === 'auto' || rawDiagramType === 'sequence')) {
+        var seqCode = buildSequenceMermaidFromAnalysis(lastOcrData._seqAnalysis, lastOcrData._bandTexts, opts);
+        $('#mermaid-output-code').val(seqCode);
+        var pCount = lastOcrData._seqAnalysis.participants.length;
+        var mCount = lastOcrData._seqAnalysis.messages.length;
+        var seqStatus = 'Sequence Diagram Ready · ' + pCount + ' participants & ' + mCount + ' messages detected';
+        $('#mermaid-status-wrap').html(
+          '<div class="pdf-status-bar">' +
+          '<div class="pdf-status-header">' +
+          '<div class="pdf-status-text">' + escapeHtml(seqStatus) + '</div>' +
+          '<div class="pdf-toolbar-actions">' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-raw">Copy Mermaid Code</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-md">Copy ```mermaid</button>' +
+          '<button type="button" class="btn btn-execute btn-sm" id="btn-download-mermaid-code">Download Code</button>' +
+          '</div>' +
+          '</div>' +
+          '<div class="ocr-metrics-row" id="mermaid-metrics-row"></div>' +
+          '</div>'
+        );
+        updateOutputs(seqCode, pCount, mCount);
+        return;
+      }
+
       var graph = extractSpatialGraphFromOcr(lastOcrData, opts);
       var code = buildMermaidFromOcrData(lastOcrData, opts);
       $('#mermaid-output-code').val(code);
@@ -2782,10 +3544,11 @@
       var engine = $('#mermaid-engine').val() || 'local';
       var lang = $('#mermaid-lang').val() || 'eng';
       var preprocessMode = $('#mermaid-preprocess').val() || 'none';
-      var diagramType = $('#mermaid-diagram-type').val() || 'flowchart';
+      var diagramType = $('#mermaid-diagram-type').val() || 'auto';
       var direction = $('#mermaid-direction').val() || 'auto';
       var outputFormat = $('#mermaid-output-format').val() || 'raw';
-      var currentOcrKey = [sourceItem.name, sourceItem.size, sourceItem.rotation, lang, preprocessMode].join('|');
+      var modeKey = (diagramType === 'auto' || diagramType === 'sequence') ? 'seq-aware' : 'flow';
+      var currentOcrKey = [sourceItem.name, sourceItem.size, sourceItem.rotation, lang, preprocessMode, modeKey].join('|');
 
       // If using local engine and OCR data for same image/lang/preprocess is already cached, rebuild Mermaid instantaneously
       if (engine === 'local' && !forceReOcr && lastOcrData && lastOcrKey === currentOcrKey) {
@@ -2805,7 +3568,7 @@
         );
       }
 
-      var canvas = buildPreprocessedCanvas(sourceItem, preprocessMode);
+      var rawCanvas = buildPreprocessedCanvas(sourceItem, 'none', false);
 
       if (engine === 'gemini' || engine === 'openai') {
         var apiKey = ($('#mermaid-api-key').val() || '').trim();
@@ -2822,7 +3585,7 @@
         } catch (e) {}
 
         showProgress('Analyzing diagram structure with ' + (engine === 'gemini' ? 'Gemini Vision' : 'OpenAI Vision') + '...', 45);
-        callVisionApi(canvas, engine, apiKey, diagramType, direction).then(function (rawMermaid) {
+        callVisionApi(rawCanvas, engine, apiKey, diagramType, direction).then(function (rawMermaid) {
           if (jobId !== jobIdCounter) return;
           var formattedCode = wrapMermaidCode(rawMermaid, outputFormat);
           $textarea.val(formattedCode);
@@ -2851,8 +3614,56 @@
         return;
       }
 
+      // First run geometric sequence diagram detection on raw pixels
+      var rawCtx = rawCanvas.getContext('2d');
+      var rawImgData = rawCtx.getImageData(0, 0, rawCanvas.width, rawCanvas.height);
+      var seqAnalysis = analyzeSequenceDiagramPixels(rawImgData.data, rawCanvas.width, rawCanvas.height);
+
+      if (seqAnalysis.isSequenceDiagram && (diagramType === 'auto' || diagramType === 'sequence')) {
+        showProgress('Sequence diagram detected (' + seqAnalysis.participants.length + ' participants, ' + seqAnalysis.messages.length + ' arrows). Reading labels...', 15);
+        var sheetData = buildSequenceOcrSheetData(rawImgData.data, rawCanvas.width, rawCanvas.height, seqAnalysis);
+        var sheetCanvas = document.createElement('canvas');
+        sheetCanvas.width = sheetData.width;
+        sheetCanvas.height = sheetData.height;
+        var sheetCtx = sheetCanvas.getContext('2d');
+        var sheetImageData = sheetCtx.createImageData(sheetData.width, sheetData.height);
+        sheetImageData.data.set(sheetData.rgba);
+        sheetCtx.putImageData(sheetImageData, 0, 0);
+
+        recognizeWithTesseract(sheetCanvas, lang, function (m) {
+          if (jobId !== jobIdCounter || !m) return;
+          var st = String(m.status || 'Reading sequence labels');
+          var p = typeof m.progress === 'number' ? m.progress : 0;
+          var label = st === 'recognizing text'
+            ? ('Reading participants & message labels (' + Math.round(p * 100) + '%)...')
+            : (st.charAt(0).toUpperCase() + st.slice(1) + ' (' + Math.round(p * 100) + '%)...');
+          showProgress(label, 15 + p * 80);
+        }).then(function (res) {
+          if (jobId !== jobIdCounter) return;
+          var ocrRes = (res && res.data) ? res.data : (res || {});
+          var bandTexts = mapOcrToSequenceBands(ocrRes, sheetData.bands);
+          lastOcrData = {
+            _seqAnalysis: seqAnalysis,
+            _bandTexts: bandTexts,
+            text: ocrRes.text || '',
+            lines: ocrRes.lines || []
+          };
+          lastOcrKey = currentOcrKey;
+          applyGraphConversionFromCachedOcr();
+        }).catch(function (err) {
+          if (jobId !== jobIdCounter) return;
+          $statusWrap.html(
+            '<div class="alert"><strong class="text-error">Diagram Conversion Failed:</strong> ' +
+            escapeHtml(err && err.message ? err.message : String(err)) +
+            '</div>'
+          );
+        });
+        return;
+      }
+
+      var cleanCanvas = buildPreprocessedCanvas(sourceItem, preprocessMode, true);
       showProgress('Scanning diagram nodes & spatial layout (' + lang + ')...', 12);
-      recognizeWithTesseract(canvas, lang, function (m) {
+      recognizeWithTesseract(cleanCanvas, lang, function (m) {
         if (jobId !== jobIdCounter || !m) return;
         var st = String(m.status || 'Analyzing diagram');
         var p = typeof m.progress === 'number' ? m.progress : 0;
@@ -2997,7 +3808,8 @@
     });
 
     $('#mermaid-diagram-type').on('change', function () {
-      var isFlow = $(this).val() === 'flowchart';
+      var v = $(this).val();
+      var isFlow = v === 'flowchart' || v === 'auto';
       $('#mermaid-direction-setting, #mermaid-node-style-setting').toggle(isFlow);
       if ($('#auto-update').prop('checked') && sourceItem) {
         runImageToMermaid(false);
@@ -3092,6 +3904,11 @@
     combineOcrResults: combineOcrResults,
     sanitizeMermaidLabel: sanitizeMermaidLabel,
     formatMermaidNodeDef: formatMermaidNodeDef,
+    analyzeSequenceDiagramPixels: analyzeSequenceDiagramPixels,
+    buildSequenceOcrSheetData: buildSequenceOcrSheetData,
+    mapOcrToSequenceBands: mapOcrToSequenceBands,
+    buildSequenceMermaidFromAnalysis: buildSequenceMermaidFromAnalysis,
+    cleanDiagramPixelsForOcr: cleanDiagramPixelsForOcr,
     extractSpatialGraphFromOcr: extractSpatialGraphFromOcr,
     buildMermaidFromOcrData: buildMermaidFromOcrData,
     wrapMermaidCode: wrapMermaidCode,

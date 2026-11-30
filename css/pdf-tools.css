@@ -387,11 +387,72 @@
   box-shadow: 0 0 0 3px rgba(var(--var-primary-rgb), 0.14);
 }
 
+.mermaid-preview-card {
+  border: 1px solid var(--var-border-color);
+  border-radius: 0.625rem;
+  background-color: var(--var-main-bg-color);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.mermaid-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.875rem;
+  background-color: var(--var-title-bg-color);
+  border-bottom: 1px solid var(--var-border-color);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--var-sidebar-color);
+}
+
+.mermaid-preview-body {
+  padding: 1rem;
+  min-height: 180px;
+  max-height: 440px;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #ffffff;
+}
+
+.mermaid-preview-body svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.mermaid-error-box {
+  width: 100%;
+  padding: 0.75rem;
+  border-radius: 0.4rem;
+  background-color: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #dc2626;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
 html.dark-theme .pdf-file-item,
 html.dark-theme .pdf-page-card,
-html.dark-theme .ocr-metric-badge {
+html.dark-theme .ocr-metric-badge,
+html.dark-theme .mermaid-preview-card {
   background-color: #0b0f19;
   border-color: #1e293b;
+}
+
+html.dark-theme .mermaid-preview-header {
+  background-color: #1e293b;
+  border-color: #334155;
+  color: #f8fafc;
+}
+
+html.dark-theme .mermaid-preview-body {
+  background-color: #f8fafc;
 }
 
 html.dark-theme .ocr-metric-badge strong {

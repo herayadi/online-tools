@@ -1821,6 +1821,1264 @@
     return runOcr;
   }
 
+  // ============================================================================
+  // 5. IMAGE TO MERMAID DIAGRAM GENERATOR & CONTROLLER
+  // ============================================================================
+  var EDGE_LABEL_REGEX = /^(yes|no|ya|tidak|true|false|valid|invalid|success|fail|failed|error|ok|retry|next|approved|rejected|pass|timeout)$/i;
+
+  function sanitizeMermaidLabel(text) {
+    var clean = String(text == null ? '' : text)
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/"/g, "'")
+      .replace(/[<>]/g, '')
+      .trim();
+    return clean || 'Step';
+  }
+
+  function formatMermaidNodeDef(id, label, nodeStyle) {
+    var style = String(nodeStyle || 'auto').toLowerCase();
+    var safe = sanitizeMermaidLabel(label);
+
+    if (style === 'rect') {
+      return id + '["' + safe + '"]';
+    }
+    if (style === 'round') {
+      return id + '("' + safe + '")';
+    }
+
+    if (/\?$/.test(safe) || /^(if|is|has|can|should|check|verify|valid|validate|apakah|cek|validasi)\b/i.test(safe)) {
+      return id + '{"' + safe + '"}';
+    }
+    if (/^(start|end|begin|stop|finish|mulai|selesai|init|done|exit)\b/i.test(safe) && safe.length <= 24) {
+      return id + '(["' + safe + '"])';
+    }
+    if (/\b(db|database|sql|mysql|postgres|mongodb|redis|storage|bucket|cache|table|tabel)\b/i.test(safe)) {
+      return id + '[("' + safe + '")]';
+    }
+    if (/\b(queue|kafka|rabbitmq|topic|event|stream|webhook)\b/i.test(safe)) {
+      return id + '[["' + safe + '"]]';
+    }
+    return id + '["' + safe + '"]';
+  }
+
+  function isDecisionNodeLabel(label) {
+    var safe = sanitizeMermaidLabel(label);
+    return /\?$/.test(safe) || /^(if|is|has|can|should|check|verify|valid|validate|apakah|cek|validasi)\b/i.test(safe);
+  }
+
+  function cleanOcrSegmentText(str) {
+    return String(str == null ? '' : str)
+      .replace(/^[\s|¦_~•·▪▸►▼▲\-–—=+*]+/, '')
+      .replace(/[\s|¦_~•·▪▸►▼▲\-–—=+*]+$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function extractRawBoxesFromOcr(ocrData) {
+    var data = ocrData || {};
+    var rawBoxes = [];
+    var lines = Array.isArray(data.lines) ? data.lines : [];
+
+    if (lines.length > 0) {
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i] || {};
+        var words = Array.isArray(ln.words) ? ln.words : [];
+
+        if (words.length > 1) {
+          var currentWords = [];
+          for (var w = 0; w < words.length; w++) {
+            var wd = words[w];
+            var wText = cleanOcrSegmentText(wd && wd.text);
+            if (!wText) continue;
+            var wb = (wd && wd.bbox) || ln.bbox || { x0: 0, y0: i * 40, x1: 120, y1: i * 40 + 24 };
+            if (currentWords.length > 0) {
+              var prev = currentWords[currentWords.length - 1];
+              var prevH = Math.max(12, prev.y1 - prev.y0);
+              var gapX = wb.x0 - prev.x1;
+              if (gapX > Math.max(48, prevH * 2.4)) {
+                rawBoxes.push({
+                  text: currentWords.map(function (x) { return x.text; }).join(' '),
+                  x0: currentWords[0].x0,
+                  y0: Math.min.apply(null, currentWords.map(function (x) { return x.y0; })),
+                  x1: prev.x1,
+                  y1: Math.max.apply(null, currentWords.map(function (x) { return x.y1; }))
+                });
+                currentWords = [];
+              }
+            }
+            currentWords.push({
+              text: wText,
+              x0: Number(wb.x0) || 0,
+              y0: Number(wb.y0) || 0,
+              x1: Number(wb.x1) || 100,
+              y1: Number(wb.y1) || 24
+            });
+          }
+          if (currentWords.length > 0) {
+            rawBoxes.push({
+              text: currentWords.map(function (x) { return x.text; }).join(' '),
+              x0: currentWords[0].x0,
+              y0: Math.min.apply(null, currentWords.map(function (x) { return x.y0; })),
+              x1: currentWords[currentWords.length - 1].x1,
+              y1: Math.max.apply(null, currentWords.map(function (x) { return x.y1; }))
+            });
+          }
+        } else {
+          var lText = cleanOcrSegmentText(ln.text);
+          if (!lText) continue;
+          var b = ln.bbox || { x0: 0, y0: i * 45, x1: 160, y1: i * 45 + 24 };
+          rawBoxes.push({
+            text: lText,
+            x0: Number(b.x0) || 0,
+            y0: Number(b.y0) || (i * 45),
+            x1: Number(b.x1) || 160,
+            y1: Number(b.y1) || (i * 45 + 24)
+          });
+        }
+      }
+    } else if (data.text) {
+      var textLines = String(data.text).replace(/\r\n?/g, '\n').split('\n');
+      for (var t = 0; t < textLines.length; t++) {
+        var cleaned = cleanOcrSegmentText(textLines[t]);
+        if (!cleaned) continue;
+        rawBoxes.push({
+          text: cleaned,
+          x0: 0,
+          y0: t * 50,
+          x1: 180,
+          y1: t * 50 + 24
+        });
+      }
+    }
+
+    var expanded = [];
+    for (var r = 0; r < rawBoxes.length; r++) {
+      var rb = rawBoxes[r];
+      if (/\s*(?:-->|->|==>|<-->|=>|→)\s*/.test(rb.text)) {
+        var parts = rb.text.split(/\s*(?:-->|->|==>|<-->|=>|→)\s*/).map(cleanOcrSegmentText).filter(Boolean);
+        if (parts.length > 1) {
+          var stepW = Math.max(40, (rb.x1 - rb.x0) / parts.length);
+          for (var p = 0; p < parts.length; p++) {
+            expanded.push({
+              text: parts[p],
+              x0: rb.x0 + p * stepW,
+              y0: rb.y0,
+              x1: rb.x0 + (p + 1) * stepW - 5,
+              y1: rb.y1,
+              inlineChainGroup: r + 1
+            });
+          }
+          continue;
+        }
+      }
+      expanded.push(rb);
+    }
+
+    expanded = expanded.filter(function (item) {
+      return item.text && item.text.length > 0 && /[a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u4E00-\u9FFF]/.test(item.text);
+    });
+
+    for (var k = 0; k < expanded.length; k++) {
+      var box = expanded[k];
+      box.w = Math.max(10, box.x1 - box.x0);
+      box.h = Math.max(10, box.y1 - box.y0);
+      box.cx = (box.x0 + box.x1) / 2;
+      box.cy = (box.y0 + box.y1) / 2;
+    }
+
+    // Merge vertically close lines belonging to the same box
+    expanded.sort(function (a, b) {
+      return a.y0 !== b.y0 ? a.y0 - b.y0 : a.x0 - b.x0;
+    });
+
+    var merged = [];
+    for (var m = 0; m < expanded.length; m++) {
+      var curr = expanded[m];
+      if (EDGE_LABEL_REGEX.test(curr.text) || curr.inlineChainGroup) {
+        merged.push(curr);
+        continue;
+      }
+
+      var didMerge = false;
+      for (var prevIdx = merged.length - 1; prevIdx >= 0; prevIdx--) {
+        var target = merged[prevIdx];
+        if (EDGE_LABEL_REGEX.test(target.text) || target.inlineChainGroup) continue;
+        var vGap = curr.y0 - target.y1;
+        var avgH = (curr.h + target.h) / 2;
+        var hDiff = Math.abs(curr.cx - target.cx);
+        var maxW = Math.max(curr.w, target.w);
+        if (vGap >= -avgH * 0.35 && vGap <= avgH * 0.72 && hDiff <= maxW * 0.55) {
+          target.text = target.text + ' ' + curr.text;
+          target.x0 = Math.min(target.x0, curr.x0);
+          target.y0 = Math.min(target.y0, curr.y0);
+          target.x1 = Math.max(target.x1, curr.x1);
+          target.y1 = Math.max(target.y1, curr.y1);
+          target.w = target.x1 - target.x0;
+          target.h = target.y1 - target.y0;
+          target.cx = (target.x0 + target.x1) / 2;
+          target.cy = (target.y0 + target.y1) / 2;
+          didMerge = true;
+          break;
+        }
+      }
+      if (!didMerge) {
+        merged.push(curr);
+      }
+    }
+
+    return merged;
+  }
+
+  function extractSpatialGraphFromOcr(ocrData, options) {
+    var opts = options || {};
+    var boxes = extractRawBoxesFromOcr(ocrData);
+    if (boxes.length === 0) {
+      return {
+        direction: opts.direction && opts.direction !== 'auto' ? opts.direction : 'TD',
+        nodes: [],
+        edges: [],
+        ranks: []
+      };
+    }
+
+    var edgeLabels = [];
+    var nodeBoxes = [];
+    for (var i = 0; i < boxes.length; i++) {
+      var b = boxes[i];
+      if (boxes.length > 2 && EDGE_LABEL_REGEX.test(b.text)) {
+        edgeLabels.push(b);
+      } else {
+        nodeBoxes.push(b);
+      }
+    }
+
+    if (nodeBoxes.length === 0) {
+      nodeBoxes = boxes;
+      edgeLabels = [];
+    }
+
+    // Determine layout orientation (TD vs LR)
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    var totalH = 0, totalW = 0;
+    for (var j = 0; j < nodeBoxes.length; j++) {
+      var nb = nodeBoxes[j];
+      if (nb.cx < minX) minX = nb.cx;
+      if (nb.cx > maxX) maxX = nb.cx;
+      if (nb.cy < minY) minY = nb.cy;
+      if (nb.cy > maxY) maxY = nb.cy;
+      totalH += nb.h;
+      totalW += nb.w;
+    }
+    var avgH = totalH / nodeBoxes.length;
+    var avgW = totalW / nodeBoxes.length;
+    var spanX = Math.max(1, maxX - minX);
+    var spanY = Math.max(1, maxY - minY);
+
+    var dir = String(opts.direction || 'auto').toUpperCase();
+    if (dir === 'AUTO') {
+      dir = (spanX > spanY * 1.75 && spanY <= avgH * 2.2) ? 'LR' : 'TD';
+    }
+
+    var isHorizontal = dir === 'LR' || dir === 'RL';
+    nodeBoxes.sort(function (a, b) {
+      if (isHorizontal) {
+        return Math.abs(a.cx - b.cx) > avgW * 0.45 ? a.cx - b.cx : a.cy - b.cy;
+      }
+      return Math.abs(a.cy - b.cy) > avgH * 0.85 ? a.cy - b.cy : a.cx - b.cx;
+    });
+
+    // Cluster into topological ranks
+    var ranks = [];
+    var rankThreshold = isHorizontal ? Math.max(45, avgW * 0.65) : Math.max(26, avgH * 0.95);
+
+    for (var n = 0; n < nodeBoxes.length; n++) {
+      var item = nodeBoxes[n];
+      var placed = false;
+      if (ranks.length > 0) {
+        var lastRank = ranks[ranks.length - 1];
+        var refCoord = isHorizontal ? lastRank.avgCoord : lastRank.avgCoord;
+        var itemCoord = isHorizontal ? item.cx : item.cy;
+        if (Math.abs(itemCoord - refCoord) <= rankThreshold) {
+          lastRank.items.push(item);
+          var sumC = 0;
+          for (var c = 0; c < lastRank.items.length; c++) {
+            sumC += isHorizontal ? lastRank.items[c].cx : lastRank.items[c].cy;
+          }
+          lastRank.avgCoord = sumC / lastRank.items.length;
+          placed = true;
+        }
+      }
+      if (!placed) {
+        ranks.push({
+          avgCoord: isHorizontal ? item.cx : item.cy,
+          items: [item]
+        });
+      }
+    }
+
+    // Sort items within each rank along secondary axis & assign IDs
+    var nodes = [];
+    var rankNodes = [];
+    var nodeCounter = 1;
+    for (var rIdx = 0; rIdx < ranks.length; rIdx++) {
+      var rItems = ranks[rIdx].items;
+      rItems.sort(function (a, b) {
+        return isHorizontal ? (a.cy - b.cy) : (a.cx - b.cx);
+      });
+      var currentRankNodes = [];
+      for (var mIdx = 0; mIdx < rItems.length; mIdx++) {
+        var raw = rItems[mIdx];
+        var nodeObj = {
+          id: 'N' + (nodeCounter++),
+          label: sanitizeMermaidLabel(raw.text),
+          cx: raw.cx,
+          cy: raw.cy,
+          w: raw.w,
+          h: raw.h,
+          rank: rIdx,
+          inlineChainGroup: raw.inlineChainGroup || 0
+        };
+        nodes.push(nodeObj);
+        currentRankNodes.push(nodeObj);
+      }
+      rankNodes.push(currentRankNodes);
+    }
+
+    function findEdgeLabelBetween(u, v, fallbackIndex, isDecisionBranch) {
+      var midX = (u.cx + v.cx) / 2;
+      var midY = (u.cy + v.cy) / 2;
+      var maxDist = Math.hypot(v.cx - u.cx, v.cy - u.cy) * 0.65 + 40;
+      var bestIdx = -1;
+      var bestDist = Infinity;
+
+      for (var e = 0; e < edgeLabels.length; e++) {
+        if (edgeLabels[e]._used) continue;
+        var d = Math.hypot(edgeLabels[e].cx - midX, edgeLabels[e].cy - midY);
+        if (d <= maxDist && d < bestDist) {
+          bestDist = d;
+          bestIdx = e;
+        }
+      }
+      if (bestIdx !== -1) {
+        edgeLabels[bestIdx]._used = true;
+        return sanitizeMermaidLabel(edgeLabels[bestIdx].text);
+      }
+      if (isDecisionBranch) {
+        return fallbackIndex === 0 ? 'Yes' : (fallbackIndex === 1 ? 'No' : '');
+      }
+      return '';
+    }
+
+    // Build edges across ranks and within inline chains
+    var edges = [];
+    var seenEdge = {};
+    function addEdge(fromNode, toNode, label) {
+      if (!fromNode || !toNode || fromNode.id === toNode.id) return;
+      var key = fromNode.id + '->' + toNode.id;
+      if (seenEdge[key]) return;
+      seenEdge[key] = true;
+      edges.push({
+        from: fromNode.id,
+        to: toNode.id,
+        label: label || ''
+      });
+    }
+
+    // First connect any inline arrow chains on the same rank
+    for (var rk = 0; rk < rankNodes.length; rk++) {
+      var rList = rankNodes[rk];
+      if (rList.length > 1) {
+        var allSameInline = true;
+        for (var q = 1; q < rList.length; q++) {
+          if (!rList[q].inlineChainGroup || rList[q].inlineChainGroup !== rList[q - 1].inlineChainGroup) {
+            allSameInline = false;
+            break;
+          }
+        }
+        if (allSameInline) {
+          for (var s = 0; s < rList.length - 1; s++) {
+            addEdge(rList[s], rList[s + 1], '');
+          }
+          rList._isInlineChain = true;
+        }
+      }
+    }
+
+    for (var layer = 0; layer < rankNodes.length - 1; layer++) {
+      var currRank = rankNodes[layer];
+      var nextRank = rankNodes[layer + 1];
+
+      var effCurr = currRank._isInlineChain ? [currRank[currRank.length - 1]] : currRank;
+      var effNext = nextRank._isInlineChain ? [nextRank[0]] : nextRank;
+
+      if (effCurr.length === 1 && effNext.length === 1) {
+        var lblSingle = findEdgeLabelBetween(effCurr[0], effNext[0], 0, false);
+        addEdge(effCurr[0], effNext[0], lblSingle);
+      } else if (effCurr.length === 1 && effNext.length > 1) {
+        var parentNode = effCurr[0];
+        var isDec = isDecisionNodeLabel(parentNode.label);
+        for (var bIdx = 0; bIdx < effNext.length; bIdx++) {
+          var bLbl = findEdgeLabelBetween(parentNode, effNext[bIdx], bIdx, isDec);
+          addEdge(parentNode, effNext[bIdx], bLbl);
+        }
+      } else if (effCurr.length > 1 && effNext.length === 1) {
+        var targetNode = effNext[0];
+        for (var cIdx = 0; cIdx < effCurr.length; cIdx++) {
+          var cLbl = findEdgeLabelBetween(effCurr[cIdx], targetNode, cIdx, false);
+          addEdge(effCurr[cIdx], targetNode, cLbl);
+        }
+      } else {
+        // Multi-to-multi: match each node in effCurr to nearest node in effNext along secondary axis
+        var usedNext = {};
+        for (var uIdx = 0; uIdx < effCurr.length; uIdx++) {
+          var uNode = effCurr[uIdx];
+          var bestV = effNext[0];
+          var minCoordDiff = Infinity;
+          for (var vIdx = 0; vIdx < effNext.length; vIdx++) {
+            var vNode = effNext[vIdx];
+            var diff = isHorizontal ? Math.abs(uNode.cy - vNode.cy) : Math.abs(uNode.cx - vNode.cx);
+            if (diff < minCoordDiff) {
+              minCoordDiff = diff;
+              bestV = vNode;
+            }
+          }
+          usedNext[bestV.id] = true;
+          addEdge(uNode, bestV, findEdgeLabelBetween(uNode, bestV, uIdx, false));
+        }
+        // Ensure no node in effNext is left disconnected
+        for (var vn = 0; vn < effNext.length; vn++) {
+          var candV = effNext[vn];
+          if (!usedNext[candV.id]) {
+            var bestU = effCurr[0];
+            var bestUDiff = Infinity;
+            for (var un = 0; un < effCurr.length; un++) {
+              var uCand = effCurr[un];
+              var uDiff = isHorizontal ? Math.abs(uCand.cy - candV.cy) : Math.abs(uCand.cx - candV.cx);
+              if (uDiff < bestUDiff) {
+                bestUDiff = uDiff;
+                bestU = uCand;
+              }
+            }
+            addEdge(bestU, candV, findEdgeLabelBetween(bestU, candV, vn, false));
+          }
+        }
+      }
+    }
+
+    return {
+      direction: dir,
+      nodes: nodes,
+      edges: edges,
+      ranks: rankNodes
+    };
+  }
+
+  function wrapMermaidCode(code, outputFormat) {
+    var trimmed = String(code == null ? '' : code).trim();
+    if (!trimmed) return '';
+    if (String(outputFormat || 'raw').toLowerCase() === 'markdown') {
+      return '```mermaid\n' + trimmed + '\n```';
+    }
+    return trimmed;
+  }
+
+  function unwrapMermaidCode(code) {
+    return String(code == null ? '' : code)
+      .replace(/^```(?:mermaid)?\s*\n?/i, '')
+      .replace(/\n?```\s*$/i, '')
+      .trim();
+  }
+
+  function buildMermaidFromOcrData(ocrData, options) {
+    var opts = options || {};
+    var rawText = String((ocrData && ocrData.text) || '').trim();
+
+    // Check if the image itself was already a screenshot of raw Mermaid code
+    if (/^(flowchart|graph|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|mindmap|gantt|pie)\b/m.test(rawText)) {
+      var cleanedRaw = unwrapMermaidCode(rawText);
+      return wrapMermaidCode(cleanedRaw, opts.outputFormat);
+    }
+
+    var graph = extractSpatialGraphFromOcr(ocrData, opts);
+    var nodes = graph.nodes;
+    var edges = graph.edges;
+    var ranks = graph.ranks;
+
+    if (nodes.length === 0) {
+      return '';
+    }
+
+    var diagramType = String(opts.diagramType || 'flowchart').toLowerCase();
+    var nodeStyle = String(opts.nodeStyle || 'auto').toLowerCase();
+    var outLines = [];
+
+    if (diagramType === 'sequence') {
+      outLines.push('sequenceDiagram');
+      var actors = [];
+      var msgNodes = [];
+
+      if (ranks.length >= 2 && ranks[0].length >= 2) {
+        actors = ranks[0];
+        for (var sr = 1; sr < ranks.length; sr++) {
+          for (var sm = 0; sm < ranks[sr].length; sm++) {
+            msgNodes.push(ranks[sr][sm]);
+          }
+        }
+      } else if (nodes.length >= 2) {
+        actors = [nodes[0], nodes[1]];
+        msgNodes = nodes.slice(2);
+      } else {
+        actors = [
+          { id: 'P1', label: 'Client', cx: 0 },
+          { id: 'P2', label: 'Server', cx: 200 }
+        ];
+        msgNodes = nodes;
+      }
+
+      for (var a = 0; a < actors.length; a++) {
+        outLines.push('  participant ' + actors[a].id + ' as "' + sanitizeMermaidLabel(actors[a].label) + '"');
+      }
+
+      if (msgNodes.length === 0 && actors.length >= 2) {
+        for (var ai = 0; ai < actors.length - 1; ai++) {
+          outLines.push('  ' + actors[ai].id + '->>' + actors[ai + 1].id + ': Request');
+        }
+      } else {
+        for (var mi = 0; mi < msgNodes.length; mi++) {
+          var mNode = msgNodes[mi];
+          var colonMatch = mNode.label.match(/^([^:]{2,25}):\s*(.+)$/);
+          var fromActor = actors[mi % actors.length];
+          var toActor = actors[(mi + 1) % actors.length];
+
+          if (actors.length >= 2 && typeof mNode.cx === 'number') {
+            var sortedByDist = actors.slice().sort(function (x, y) {
+              return Math.abs(x.cx - mNode.cx) - Math.abs(y.cx - mNode.cx);
+            });
+            fromActor = sortedByDist[0];
+            toActor = sortedByDist[1] || actors[(mi + 1) % actors.length];
+            if (fromActor.cx > toActor.cx && mi % 2 === 0) {
+              var tmpA = fromActor;
+              fromActor = toActor;
+              toActor = tmpA;
+            }
+          }
+
+          var msgText = colonMatch ? colonMatch[2] : mNode.label;
+          var arrow = (mi % 2 === 1 && /^(200|ok|response|return|result|success|error)/i.test(msgText)) ? '-->>' : '->>';
+          outLines.push('  ' + fromActor.id + arrow + toActor.id + ': ' + sanitizeMermaidLabel(msgText));
+        }
+      }
+      return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+    }
+
+    if (diagramType === 'state') {
+      outLines.push('stateDiagram-v2');
+      for (var st = 0; st < nodes.length; st++) {
+        outLines.push('  state "' + sanitizeMermaidLabel(nodes[st].label) + '" as ' + nodes[st].id);
+      }
+      if (nodes.length > 0) {
+        outLines.push('  [*] --> ' + nodes[0].id);
+      }
+      for (var se = 0; se < edges.length; se++) {
+        var sEdge = edges[se];
+        var sLabel = sEdge.label ? (' : ' + sanitizeMermaidLabel(sEdge.label)) : '';
+        outLines.push('  ' + sEdge.from + ' --> ' + sEdge.to + sLabel);
+      }
+      if (nodes.length > 1) {
+        outLines.push('  ' + nodes[nodes.length - 1].id + ' --> [*]');
+      }
+      return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+    }
+
+    if (diagramType === 'mindmap') {
+      outLines.push('mindmap');
+      var rootLabel = sanitizeMermaidLabel(nodes[0].label);
+      outLines.push('  root(("' + rootLabel + '"))');
+      if (ranks.length <= 1) {
+        for (var mn = 1; mn < nodes.length; mn++) {
+          outLines.push('    "' + sanitizeMermaidLabel(nodes[mn].label) + '"');
+        }
+      } else {
+        var startRank = ranks[0].length === 1 ? 1 : 0;
+        for (var mr = startRank; mr < ranks.length; mr++) {
+          var indent = mr === startRank ? '    ' : '      ';
+          for (var mk = 0; mk < ranks[mr].length; mk++) {
+            if (mr === 0 && mk === 0) continue;
+            outLines.push(indent + '"' + sanitizeMermaidLabel(ranks[mr][mk].label) + '"');
+          }
+        }
+      }
+      return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+    }
+
+    if (diagramType === 'class') {
+      outLines.push('classDiagram');
+      for (var cl = 0; cl < nodes.length; cl++) {
+        var cName = 'Class_' + nodes[cl].id;
+        outLines.push('  class ' + cName + '["' + sanitizeMermaidLabel(nodes[cl].label) + '"]');
+      }
+      for (var ce = 0; ce < edges.length; ce++) {
+        var cEdge = edges[ce];
+        var cLbl = cEdge.label ? (' : ' + sanitizeMermaidLabel(cEdge.label)) : '';
+        outLines.push('  Class_' + cEdge.from + ' --> Class_' + cEdge.to + cLbl);
+      }
+      return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+    }
+
+    // Default: Flowchart (TD, LR, BT, RL)
+    var flowDir = graph.direction || 'TD';
+    outLines.push('flowchart ' + flowDir);
+    for (var fn = 0; fn < nodes.length; fn++) {
+      outLines.push('  ' + formatMermaidNodeDef(nodes[fn].id, nodes[fn].label, nodeStyle));
+    }
+    for (var fe = 0; fe < edges.length; fe++) {
+      var fEdge = edges[fe];
+      if (fEdge.label) {
+        outLines.push('  ' + fEdge.from + ' -->|"' + sanitizeMermaidLabel(fEdge.label) + '"| ' + fEdge.to);
+      } else {
+        outLines.push('  ' + fEdge.from + ' --> ' + fEdge.to);
+      }
+    }
+
+    return wrapMermaidCode(outLines.join('\n'), opts.outputFormat);
+  }
+
+  function initImageToMermaid() {
+    var sourceItem = null;
+    var lastOcrData = null;
+    var lastOcrKey = '';
+    var jobIdCounter = 0;
+    var previewRenderCounter = 0;
+    var lastSvgMarkup = '';
+    var activeWorker = null;
+    var activeWorkerLang = null;
+    var activeLogger = null;
+
+    var savedApiKey = '';
+    try {
+      savedApiKey = localStorage.getItem('OT_MERMAID_VISION_KEY') || '';
+    } catch (e) {}
+    if (savedApiKey && $('#mermaid-api-key').length) {
+      $('#mermaid-api-key').val(savedApiKey);
+    }
+
+    function buildPreprocessedCanvas(item, preprocessMode) {
+      var rot = ((item.rotation % 360) + 360) % 360;
+      var swap = rot === 90 || rot === 270;
+      var w = swap ? item.height : item.width;
+      var h = swap ? item.width : item.height;
+
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, w);
+      canvas.height = Math.max(1, h);
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.save();
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      if (rot !== 0) {
+        ctx.rotate((rot * Math.PI) / 180);
+      }
+      ctx.drawImage(item.img, -item.width / 2, -item.height / 2, item.width, item.height);
+      ctx.restore();
+
+      if (preprocessMode && preprocessMode !== 'none') {
+        var imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        preprocessOcrPixels(imgData.data, preprocessMode);
+        ctx.putImageData(imgData, 0, 0);
+      }
+      return canvas;
+    }
+
+    function recognizeWithTesseract(canvas, lang, onProgress) {
+      if (!window.Tesseract) {
+        return Promise.reject(new Error('Tesseract.js OCR engine is not loaded yet.'));
+      }
+      activeLogger = onProgress;
+
+      if (activeWorker && activeWorkerLang === lang && typeof activeWorker.recognize === 'function') {
+        return activeWorker.recognize(canvas);
+      }
+
+      var cleanup = Promise.resolve();
+      if (activeWorker && typeof activeWorker.terminate === 'function') {
+        var old = activeWorker;
+        activeWorker = null;
+        activeWorkerLang = null;
+        cleanup = Promise.resolve(old.terminate()).catch(function () {});
+      }
+
+      return cleanup.then(function () {
+        if (typeof window.Tesseract.createWorker === 'function') {
+          return window.Tesseract.createWorker(lang, 1, {
+            logger: function (m) {
+              if (activeLogger) activeLogger(m);
+            }
+          }).then(function (worker) {
+            if (worker && typeof worker.recognize === 'function') {
+              activeWorker = worker;
+              activeWorkerLang = lang;
+              return worker.recognize(canvas);
+            }
+            return window.Tesseract.recognize(canvas, lang, {
+              logger: function (m) {
+                if (activeLogger) activeLogger(m);
+              }
+            });
+          }).catch(function () {
+            return window.Tesseract.recognize(canvas, lang, {
+              logger: function (m) {
+                if (activeLogger) activeLogger(m);
+              }
+            });
+          });
+        }
+        return window.Tesseract.recognize(canvas, lang, {
+          logger: function (m) {
+            if (activeLogger) activeLogger(m);
+          }
+        });
+      });
+    }
+
+    function callVisionApi(canvas, engine, apiKey, diagramType, direction) {
+      var dataUrl = canvas.toDataURL('image/png');
+      var base64 = dataUrl.split(',')[1];
+      var typeInstruction = diagramType === 'sequence'
+        ? 'Use sequenceDiagram syntax.'
+        : (diagramType === 'state'
+          ? 'Use stateDiagram-v2 syntax.'
+          : (diagramType === 'mindmap'
+            ? 'Use mindmap syntax.'
+            : (diagramType === 'class'
+              ? 'Use classDiagram syntax.'
+              : ('Use flowchart ' + (direction === 'auto' ? 'TD (or LR if horizontal)' : direction) + ' syntax.'))));
+
+      var promptText =
+        'Convert this diagram image into valid Mermaid.js code. ' +
+        typeInstruction + ' ' +
+        'Always quote node labels containing special characters or parentheses (for example N1["Label (Info)"]). ' +
+        'Return ONLY the raw Mermaid code without markdown code fences or extra explanation.';
+
+      if (engine === 'gemini') {
+        var geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(apiKey);
+        return fetch(geminiUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: promptText },
+                { inline_data: { mime_type: 'image/png', data: base64 } }
+              ]
+            }]
+          })
+        }).then(function (res) {
+          if (!res.ok) throw new Error('Gemini API returned HTTP ' + res.status);
+          return res.json();
+        }).then(function (json) {
+          var text = json &&
+            json.candidates &&
+            json.candidates[0] &&
+            json.candidates[0].content &&
+            json.candidates[0].content.parts &&
+            json.candidates[0].content.parts[0] &&
+            json.candidates[0].content.parts[0].text;
+          if (!text) throw new Error('Empty response from Gemini Vision API.');
+          return unwrapMermaidCode(text);
+        });
+      }
+
+      // OpenAI Vision API
+      return fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + apiKey
+        },
+        body: JSON.stringify({
+          model: 'gpt-4o-mini',
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: promptText },
+              { type: 'image_url', image_url: { url: dataUrl } }
+            ]
+          }],
+          temperature: 0.1
+        })
+      }).then(function (res) {
+        if (!res.ok) throw new Error('OpenAI API returned HTTP ' + res.status);
+        return res.json();
+      }).then(function (json) {
+        var text = json &&
+          json.choices &&
+          json.choices[0] &&
+          json.choices[0].message &&
+          json.choices[0].message.content;
+        if (!text) throw new Error('Empty response from OpenAI Vision API.');
+        return unwrapMermaidCode(text);
+      });
+    }
+
+    function renderMermaidLivePreview(codeText) {
+      var $previewBody = $('#mermaid-preview-body');
+      var raw = unwrapMermaidCode(codeText);
+      if (!raw) {
+        lastSvgMarkup = '';
+        $previewBody.html('<span style="color:#64748b;font-size:13px">Live diagram preview will appear here once Mermaid code is generated.</span>');
+        return;
+      }
+
+      if (!window.mermaid) {
+        $previewBody.html('<span style="color:#64748b;font-size:13px">Loading Mermaid preview renderer...</span>');
+        return;
+      }
+
+      try {
+        window.mermaid.initialize({
+          startOnLoad: false,
+          theme: 'default',
+          securityLevel: 'loose',
+          flowchart: { htmlLabels: true, curve: 'basis' }
+        });
+      } catch (e) {}
+
+      var renderId = 'mermaid-live-svg-' + (++previewRenderCounter);
+      try {
+        var renderResult = window.mermaid.render(renderId, raw);
+        if (renderResult && typeof renderResult.then === 'function') {
+          renderResult.then(function (out) {
+            var svg = (out && out.svg) ? out.svg : String(out || '');
+            lastSvgMarkup = svg;
+            $previewBody.html(svg);
+          }).catch(function (err) {
+            lastSvgMarkup = '';
+            $previewBody.html('<div class="mermaid-error-box">Mermaid Syntax Warning:\n' + escapeHtml(err && err.message ? err.message : String(err)) + '</div>');
+          });
+        } else if (typeof renderResult === 'string') {
+          lastSvgMarkup = renderResult;
+          $previewBody.html(renderResult);
+        }
+      } catch (err) {
+        lastSvgMarkup = '';
+        $previewBody.html('<div class="mermaid-error-box">Mermaid Syntax Warning:\n' + escapeHtml(err && err.message ? err.message : String(err)) + '</div>');
+      }
+    }
+
+    function updateOutputs(codeText, nodeCount, edgeCount) {
+      var outFormat = $('#mermaid-output-format').val() || 'raw';
+      var defaultExt = outFormat === 'markdown' ? '.md' : '.mmd';
+      var outFilename = ($('#mermaid-output-filename').val() || ('diagram' + defaultExt)).trim() || ('diagram' + defaultExt);
+
+      if (codeText && codeText.length > 0) {
+        var bytes = typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(codeText)
+          : stringToAsciiBytes(codeText);
+        if (window.ot && ot.setBlobDownload) {
+          ot.setBlobDownload({
+            filename: outFilename,
+            content: bytes,
+            type: 'text/plain;charset=utf-8'
+          });
+        }
+      } else if (window.ot && ot.clearDownload) {
+        ot.clearDownload();
+      }
+
+      var metrics = computeTextMetrics(codeText);
+      var badges = '';
+      if (typeof nodeCount === 'number') {
+        badges += '<span class="ocr-metric-badge">Nodes: <strong>' + nodeCount + '</strong></span>';
+      }
+      if (typeof edgeCount === 'number') {
+        badges += '<span class="ocr-metric-badge">Connections: <strong>' + edgeCount + '</strong></span>';
+      }
+      badges += '<span class="ocr-metric-badge">Lines: <strong>' + metrics.lines + '</strong></span>';
+      $('#mermaid-metrics-row').html(badges);
+
+      renderMermaidLivePreview(codeText);
+    }
+
+    function renderSourceCard() {
+      var $list = $('#mermaid-file-list');
+      var $info = $('#mermaid-file-info');
+      if (!sourceItem) {
+        $info.text('No diagram image selected');
+        $list.empty();
+        return;
+      }
+
+      var rotInfo = sourceItem.rotation ? ' · Rotated ' + sourceItem.rotation + '°' : '';
+      $info.text(sourceItem.name + ' (' + sourceItem.width + ' × ' + sourceItem.height + ' px)');
+      var html = '<div class="pdf-file-item">';
+      html += '<span class="pdf-file-index">1</span>';
+      html += '<img class="pdf-file-thumb" src="' + sourceItem.url + '" alt="' + escapeHtml(sourceItem.name) + '" style="transform:rotate(' + (sourceItem.rotation || 0) + 'deg)">';
+      html += '<div class="pdf-file-meta">';
+      html += '<div class="pdf-file-name">' + escapeHtml(sourceItem.name) + '</div>';
+      html += '<div class="pdf-file-details">' + sourceItem.width + ' × ' + sourceItem.height + ' px · ' + formatBytes(sourceItem.size) + rotInfo + '</div>';
+      html += '</div>';
+      html += '<div class="pdf-file-actions">';
+      html += '<button type="button" class="pdf-icon-btn" id="btn-mermaid-rot-left" title="Rotate Left 90°">↶</button>';
+      html += '<button type="button" class="pdf-icon-btn" id="btn-mermaid-rot-right" title="Rotate Right 90°">↷</button>';
+      html += '<button type="button" class="pdf-icon-btn danger" id="btn-mermaid-remove" title="Remove">×</button>';
+      html += '</div>';
+      html += '</div>';
+      $list.html(html);
+    }
+
+    function applyGraphConversionFromCachedOcr() {
+      if (!lastOcrData) return;
+      var opts = {
+        diagramType: $('#mermaid-diagram-type').val() || 'flowchart',
+        direction: $('#mermaid-direction').val() || 'auto',
+        nodeStyle: $('#mermaid-node-style').val() || 'auto',
+        outputFormat: $('#mermaid-output-format').val() || 'raw'
+      };
+      var graph = extractSpatialGraphFromOcr(lastOcrData, opts);
+      var code = buildMermaidFromOcrData(lastOcrData, opts);
+      $('#mermaid-output-code').val(code);
+
+      var statusMsg = code
+        ? ('Mermaid Diagram Ready · ' + graph.nodes.length + ' nodes & ' + graph.edges.length + ' connections detected')
+        : 'No text nodes detected in the image. Try adjusting Image Pre-processing.';
+
+      $('#mermaid-status-wrap').html(
+        '<div class="pdf-status-bar">' +
+        '<div class="pdf-status-header">' +
+        '<div class="pdf-status-text">' + escapeHtml(statusMsg) + '</div>' +
+        '<div class="pdf-toolbar-actions">' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-raw">Copy Mermaid Code</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-md">Copy ```mermaid</button>' +
+        '<button type="button" class="btn btn-execute btn-sm" id="btn-download-mermaid-code">Download Code</button>' +
+        '</div>' +
+        '</div>' +
+        '<div class="ocr-metrics-row" id="mermaid-metrics-row"></div>' +
+        '</div>'
+      );
+
+      updateOutputs(code, graph.nodes.length, graph.edges.length);
+    }
+
+    function runImageToMermaid(forceReOcr) {
+      var $statusWrap = $('#mermaid-status-wrap');
+      var $textarea = $('#mermaid-output-code');
+
+      if (!sourceItem) {
+        jobIdCounter++;
+        $statusWrap.html(
+          '<div class="pdf-status-bar"><div class="pdf-status-header">' +
+          '<div class="pdf-status-text">Drop, select, or paste (Ctrl+V) a diagram image or flowchart screenshot to generate Mermaid code.</div>' +
+          '</div></div>'
+        );
+        if (!$textarea.val()) {
+          renderMermaidLivePreview('');
+        }
+        return;
+      }
+
+      var engine = $('#mermaid-engine').val() || 'local';
+      var lang = $('#mermaid-lang').val() || 'eng';
+      var preprocessMode = $('#mermaid-preprocess').val() || 'none';
+      var diagramType = $('#mermaid-diagram-type').val() || 'flowchart';
+      var direction = $('#mermaid-direction').val() || 'auto';
+      var outputFormat = $('#mermaid-output-format').val() || 'raw';
+      var currentOcrKey = [sourceItem.name, sourceItem.size, sourceItem.rotation, lang, preprocessMode].join('|');
+
+      // If using local engine and OCR data for same image/lang/preprocess is already cached, rebuild Mermaid instantaneously
+      if (engine === 'local' && !forceReOcr && lastOcrData && lastOcrKey === currentOcrKey) {
+        applyGraphConversionFromCachedOcr();
+        return;
+      }
+
+      var jobId = ++jobIdCounter;
+      function showProgress(msg, pct) {
+        if (jobId !== jobIdCounter) return;
+        var clamped = Math.max(5, Math.min(100, Math.round(pct || 10)));
+        $statusWrap.html(
+          '<div class="pdf-status-bar">' +
+          '<div class="pdf-status-header"><div class="pdf-status-text">' + escapeHtml(msg) + '</div></div>' +
+          '<div class="pdf-progress-track"><div class="pdf-progress-fill" style="width:' + clamped + '%"></div></div>' +
+          '</div>'
+        );
+      }
+
+      var canvas = buildPreprocessedCanvas(sourceItem, preprocessMode);
+
+      if (engine === 'gemini' || engine === 'openai') {
+        var apiKey = ($('#mermaid-api-key').val() || '').trim();
+        if (!apiKey) {
+          $statusWrap.html(
+            '<div class="alert"><strong class="text-error">API Key Required:</strong> Please enter your ' +
+            (engine === 'gemini' ? 'Google Gemini' : 'OpenAI') +
+            ' API Key in Settings, or switch Conversion Engine back to <strong>Local OCR &amp; Spatial Layout (Free)</strong>.</div>'
+          );
+          return;
+        }
+        try {
+          localStorage.setItem('OT_MERMAID_VISION_KEY', apiKey);
+        } catch (e) {}
+
+        showProgress('Analyzing diagram structure with ' + (engine === 'gemini' ? 'Gemini Vision' : 'OpenAI Vision') + '...', 45);
+        callVisionApi(canvas, engine, apiKey, diagramType, direction).then(function (rawMermaid) {
+          if (jobId !== jobIdCounter) return;
+          var formattedCode = wrapMermaidCode(rawMermaid, outputFormat);
+          $textarea.val(formattedCode);
+          $statusWrap.html(
+            '<div class="pdf-status-bar">' +
+            '<div class="pdf-status-header">' +
+            '<div class="pdf-status-text">Mermaid Diagram Generated via AI Vision</div>' +
+            '<div class="pdf-toolbar-actions">' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-raw">Copy Mermaid Code</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-mermaid-md">Copy ```mermaid</button>' +
+            '<button type="button" class="btn btn-execute btn-sm" id="btn-download-mermaid-code">Download Code</button>' +
+            '</div>' +
+            '</div>' +
+            '<div class="ocr-metrics-row" id="mermaid-metrics-row"></div>' +
+            '</div>'
+          );
+          updateOutputs(formattedCode, null, null);
+        }).catch(function (err) {
+          if (jobId !== jobIdCounter) return;
+          $statusWrap.html(
+            '<div class="alert"><strong class="text-error">Vision API Error:</strong> ' +
+            escapeHtml(err && err.message ? err.message : String(err)) +
+            '</div>'
+          );
+        });
+        return;
+      }
+
+      showProgress('Scanning diagram nodes & spatial layout (' + lang + ')...', 12);
+      recognizeWithTesseract(canvas, lang, function (m) {
+        if (jobId !== jobIdCounter || !m) return;
+        var st = String(m.status || 'Analyzing diagram');
+        var p = typeof m.progress === 'number' ? m.progress : 0;
+        var label = st === 'recognizing text'
+          ? ('Detecting diagram nodes & coordinates (' + Math.round(p * 100) + '%)...')
+          : (st.charAt(0).toUpperCase() + st.slice(1) + ' (' + Math.round(p * 100) + '%)...');
+        showProgress(label, 12 + p * 82);
+      }).then(function (res) {
+        if (jobId !== jobIdCounter) return;
+        lastOcrData = (res && res.data) ? res.data : (res || {});
+        lastOcrKey = currentOcrKey;
+        applyGraphConversionFromCachedOcr();
+      }).catch(function (err) {
+        if (jobId !== jobIdCounter) return;
+        $statusWrap.html(
+          '<div class="alert"><strong class="text-error">Diagram Conversion Failed:</strong> ' +
+          escapeHtml(err && err.message ? err.message : String(err)) +
+          '</div>'
+        );
+      });
+    }
+
+    function loadDiagramFile(file) {
+      if (!file) return;
+      if (!(/^image\//i.test(file.type) || /\.(jpe?g|png|webp|gif|bmp)$/i.test(file.name || ''))) {
+        if (window.showMessage) showMessage('Please select a valid image file (JPG, PNG, WebP, BMP).', true);
+        return;
+      }
+      loadImageFromFile(file).then(function (loaded) {
+        if (sourceItem && sourceItem.url) URL.revokeObjectURL(sourceItem.url);
+        loaded.rotation = 0;
+        sourceItem = loaded;
+        lastOcrData = null;
+        lastOcrKey = '';
+        renderSourceCard();
+        if ($('#auto-update').prop('checked')) {
+          runImageToMermaid(true);
+        }
+      }).catch(function (err) {
+        if (window.showMessage) showMessage(err && err.message ? err.message : 'Failed to load image', true);
+      });
+    }
+
+    $('#mermaid-dropzone').on('dragover', function (e) {
+      e.preventDefault();
+      $(this).addClass('hover');
+    }).on('dragleave', function () {
+      $(this).removeClass('hover');
+    }).on('drop', function (e) {
+      e.preventDefault();
+      $(this).removeClass('hover');
+      var dt = e.originalEvent && e.originalEvent.dataTransfer;
+      if (dt && dt.files && dt.files[0]) loadDiagramFile(dt.files[0]);
+    });
+
+    $('#mermaid-file-input').on('change', function () {
+      if (this.files && this.files[0]) loadDiagramFile(this.files[0]);
+      this.value = '';
+    });
+
+    $('#btn-mermaid-paste').on('click', function () {
+      if (navigator.clipboard && typeof navigator.clipboard.read === 'function') {
+        navigator.clipboard.read().then(function (clipItems) {
+          var found = false;
+          var chain = Promise.resolve();
+          clipItems.forEach(function (clipItem) {
+            var imgType = (clipItem.types || []).find(function (t) { return /^image\//i.test(t); });
+            if (imgType && !found) {
+              found = true;
+              chain = chain.then(function () {
+                return clipItem.getType(imgType).then(function (blob) {
+                  var ext = imgType.split('/')[1] || 'png';
+                  loadDiagramFile(new File([blob], 'diagram-clipboard-' + Date.now() + '.' + ext, { type: imgType }));
+                });
+              });
+            }
+          });
+          return chain.then(function () {
+            if (!found && window.showMessage) {
+              showMessage('No image found in clipboard. Take a screenshot and press Ctrl+V.', true);
+            }
+          });
+        }).catch(function () {
+          if (window.showMessage) showMessage('Press Ctrl+V (or Cmd+V) anywhere on this page to paste a diagram screenshot.');
+        });
+      } else if (window.showMessage) {
+        showMessage('Press Ctrl+V (or Cmd+V) anywhere on this page to paste a diagram screenshot.');
+      }
+    });
+
+    $(document).on('paste', function (e) {
+      if ($(e.target).is('input, textarea')) return;
+      var cd = e.originalEvent && e.originalEvent.clipboardData;
+      if (!cd || !cd.items) return;
+      for (var i = 0; i < cd.items.length; i++) {
+        var item = cd.items[i];
+        if (item.kind === 'file' && /^image\//i.test(item.type)) {
+          var blob = item.getAsFile();
+          if (blob) {
+            e.preventDefault();
+            var ext = (item.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+            loadDiagramFile(new File([blob], 'pasted-diagram-' + Date.now() + '.' + ext, { type: item.type }));
+            if (window.showMessage) showMessage('Diagram image pasted from clipboard');
+            break;
+          }
+        }
+      }
+    });
+
+    $('#mermaid-file-list').on('click', '#btn-mermaid-rot-left', function () {
+      if (!sourceItem) return;
+      sourceItem.rotation = ((sourceItem.rotation || 0) + 270) % 360;
+      renderSourceCard();
+      if ($('#auto-update').prop('checked')) runImageToMermaid(true);
+    });
+
+    $('#mermaid-file-list').on('click', '#btn-mermaid-rot-right', function () {
+      if (!sourceItem) return;
+      sourceItem.rotation = ((sourceItem.rotation || 0) + 90) % 360;
+      renderSourceCard();
+      if ($('#auto-update').prop('checked')) runImageToMermaid(true);
+    });
+
+    $('#mermaid-file-list').on('click', '#btn-mermaid-remove', function () {
+      if (sourceItem && sourceItem.url) URL.revokeObjectURL(sourceItem.url);
+      sourceItem = null;
+      lastOcrData = null;
+      lastOcrKey = '';
+      renderSourceCard();
+      $('#mermaid-output-code').val('');
+      runImageToMermaid(false);
+    });
+
+    $('#mermaid-engine').on('change', function () {
+      var val = $(this).val();
+      var isAi = val === 'gemini' || val === 'openai';
+      $('#mermaid-api-key-setting').toggle(isAi);
+      $('.mermaid-local-only').toggle(!isAi);
+      if ($('#auto-update').prop('checked') && sourceItem) {
+        runImageToMermaid(false);
+      }
+    });
+
+    $('#mermaid-diagram-type').on('change', function () {
+      var isFlow = $(this).val() === 'flowchart';
+      $('#mermaid-direction-setting, #mermaid-node-style-setting').toggle(isFlow);
+      if ($('#auto-update').prop('checked') && sourceItem) {
+        runImageToMermaid(false);
+      }
+    });
+
+    $('.js-pdf-option').on('change', function () {
+      if ($('#auto-update').prop('checked') && sourceItem) {
+        runImageToMermaid(false);
+      }
+    });
+
+    var codeEditTimer = null;
+    $('#mermaid-output-code').on('input', function () {
+      var currentCode = $(this).val() || '';
+      clearTimeout(codeEditTimer);
+      codeEditTimer = setTimeout(function () {
+        updateOutputs(currentCode, null, null);
+      }, 180);
+    });
+
+    function copyTextToClipboard(text, message) {
+      if (!text) {
+        if (window.showMessage) showMessage('No Mermaid code to copy.', true);
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          if (window.showMessage) showMessage(message);
+        });
+      } else {
+        var $temp = $('<textarea>').val(text).appendTo('body').select();
+        document.execCommand('copy');
+        $temp.remove();
+        if (window.showMessage) showMessage(message);
+      }
+    }
+
+    $('#output').on('click', '#btn-copy-mermaid-raw', function () {
+      var raw = unwrapMermaidCode($('#mermaid-output-code').val() || '');
+      copyTextToClipboard(raw, 'Raw Mermaid code copied');
+    });
+
+    $('#output').on('click', '#btn-copy-mermaid-md', function () {
+      var raw = unwrapMermaidCode($('#mermaid-output-code').val() || '');
+      var md = raw ? ('```mermaid\n' + raw + '\n```') : '';
+      copyTextToClipboard(md, 'Markdown ```mermaid block copied');
+    });
+
+    $('#output').on('click', '#btn-download-mermaid-code', function () {
+      var code = $('#mermaid-output-code').val() || '';
+      if (!code) {
+        if (window.showMessage) showMessage('No Mermaid code to download.', true);
+        return;
+      }
+      var outFormat = $('#mermaid-output-format').val() || 'raw';
+      var defaultExt = outFormat === 'markdown' ? '.md' : '.mmd';
+      var outFilename = ($('#mermaid-output-filename').val() || ('diagram' + defaultExt)).trim() || ('diagram' + defaultExt);
+      var bytes = typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(code)
+        : stringToAsciiBytes(code);
+      triggerBlobDownload(bytes, outFilename, 'text/plain;charset=utf-8');
+    });
+
+    $('#output').on('click', '#btn-download-mermaid-svg', function () {
+      if (!lastSvgMarkup) {
+        if (window.showMessage) showMessage('No rendered SVG diagram available to download.', true);
+        return;
+      }
+      var bytes = typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(lastSvgMarkup)
+        : stringToAsciiBytes(lastSvgMarkup);
+      triggerBlobDownload(bytes, 'mermaid-diagram.svg', 'image/svg+xml;charset=utf-8');
+    });
+
+    runImageToMermaid(false);
+    return function () {
+      runImageToMermaid(true);
+    };
+  }
+
   var api = {
     computePageLayout: computePageLayout,
     buildPdfFromJpegs: buildPdfFromJpegs,
@@ -1832,11 +3090,18 @@
     formatOcrText: formatOcrText,
     computeTextMetrics: computeTextMetrics,
     combineOcrResults: combineOcrResults,
+    sanitizeMermaidLabel: sanitizeMermaidLabel,
+    formatMermaidNodeDef: formatMermaidNodeDef,
+    extractSpatialGraphFromOcr: extractSpatialGraphFromOcr,
+    buildMermaidFromOcrData: buildMermaidFromOcrData,
+    wrapMermaidCode: wrapMermaidCode,
+    unwrapMermaidCode: unwrapMermaidCode,
     formatBytes: formatBytes,
     initJpgToPdf: initJpgToPdf,
     initPdfToJpg: initPdfToJpg,
     initWatermark: initWatermark,
-    initImageToText: initImageToText
+    initImageToText: initImageToText,
+    initImageToMermaid: initImageToMermaid
   };
 
   if (typeof window !== 'undefined') {

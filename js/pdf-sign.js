@@ -477,9 +477,23 @@
         }
       });
 
-      // Drag to move
-      $overlay.on('pointerdown', function (e) {
-        if ($(e.target).hasClass('sig-resize-handle') || $(e.target).hasClass('sig-remove-btn')) {
+      // Drag to move (use native listeners so jQuery 1.10 doesn't strip clientX/Y from PointerEvent)
+      var overlayEl = $overlay[0];
+      var resizeEl = $overlay.find('.sig-resize-handle')[0];
+
+      function getClientXY(ev) {
+        var src = ev.originalEvent || ev;
+        if (src.touches && src.touches.length) {
+          return { x: src.touches[0].clientX, y: src.touches[0].clientY };
+        }
+        return { x: src.clientX, y: src.clientY };
+      }
+
+      overlayEl.addEventListener('pointerdown', function (e) {
+        if (
+          e.target === resizeEl ||
+          (e.target && e.target.classList && e.target.classList.contains('sig-remove-btn'))
+        ) {
           return;
         }
         e.preventDefault();
@@ -489,63 +503,70 @@
         $overlay.addClass('is-selected');
 
         var rect = stageEl.getBoundingClientRect();
-        var startX = e.clientX;
-        var startY = e.clientY;
+        var startPos = getClientXY(e);
         var origXPct = placement.xPct;
         var origYPct = placement.yPct;
 
         function onMove(ev) {
-          var dx = (ev.clientX - startX) / Math.max(1, rect.width);
-          var dy = (ev.clientY - startY) / Math.max(1, rect.height);
+          var pos = getClientXY(ev);
+          var dx = (pos.x - startPos.x) / Math.max(1, rect.width);
+          var dy = (pos.y - startPos.y) / Math.max(1, rect.height);
           placement.xPct = Math.max(0, Math.min(1 - placement.wPct, origXPct + dx));
           placement.yPct = Math.max(0, Math.min(1 - placement.hPct, origYPct + dy));
-          $overlay.css({
-            left: (placement.xPct * 100).toFixed(3) + '%',
-            top: (placement.yPct * 100).toFixed(3) + '%'
-          });
+          overlayEl.style.left = (placement.xPct * 100).toFixed(3) + '%';
+          overlayEl.style.top = (placement.yPct * 100).toFixed(3) + '%';
         }
 
         function onUp() {
-          $(window).off('pointermove', onMove).off('pointerup pointercancel', onUp);
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
         }
 
-        $(window).on('pointermove', onMove).on('pointerup pointercancel', onUp);
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
       });
 
       // Corner resize handle (aspect-ratio locked)
-      $overlay.find('.sig-resize-handle').on('pointerdown', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        selectedPlacementId = placement.id;
+      if (resizeEl) {
+        resizeEl.addEventListener('pointerdown', function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          selectedPlacementId = placement.id;
 
-        var rect = stageEl.getBoundingClientRect();
-        var startX = e.clientX;
-        var origWPct = placement.wPct;
-        var origHPct = placement.hPct;
-        var aspect = origWPct / Math.max(0.001, origHPct);
+          var rect = stageEl.getBoundingClientRect();
+          var startPos = getClientXY(e);
+          var origWPct = placement.wPct;
+          var origHPct = placement.hPct;
+          var aspect = origWPct / Math.max(0.001, origHPct);
 
-        function onResize(ev) {
-          var dx = (ev.clientX - startX) / Math.max(1, rect.width);
-          var newWPct = Math.max(0.05, Math.min(1 - placement.xPct, origWPct + dx));
-          var newHPct = newWPct / aspect;
-          if (placement.yPct + newHPct > 1) {
-            newHPct = 1 - placement.yPct;
-            newWPct = newHPct * aspect;
+          function onResize(ev) {
+            var pos = getClientXY(ev);
+            var dx = (pos.x - startPos.x) / Math.max(1, rect.width);
+            var newWPct = Math.max(0.05, Math.min(1 - placement.xPct, origWPct + dx));
+            var newHPct = newWPct / aspect;
+            if (placement.yPct + newHPct > 1) {
+              newHPct = 1 - placement.yPct;
+              newWPct = newHPct * aspect;
+            }
+            placement.wPct = newWPct;
+            placement.hPct = newHPct;
+            overlayEl.style.width = (placement.wPct * 100).toFixed(3) + '%';
+            overlayEl.style.height = (placement.hPct * 100).toFixed(3) + '%';
           }
-          placement.wPct = newWPct;
-          placement.hPct = newHPct;
-          $overlay.css({
-            width: (placement.wPct * 100).toFixed(3) + '%',
-            height: (placement.hPct * 100).toFixed(3) + '%'
-          });
-        }
 
-        function onUp() {
-          $(window).off('pointermove', onResize).off('pointerup pointercancel', onUp);
-        }
+          function onUp() {
+            window.removeEventListener('pointermove', onResize);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+          }
 
-        $(window).on('pointermove', onResize).on('pointerup pointercancel', onUp);
-      });
+          window.addEventListener('pointermove', onResize);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        });
+      }
     }
 
     function refreshAllOverlays() {
